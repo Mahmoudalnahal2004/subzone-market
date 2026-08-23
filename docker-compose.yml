@@ -1,0 +1,14 @@
+services:
+  subzone:
+    build: .
+    env_file: .env
+    environment:
+      DATABASE_URL: sqlite:////app/data/subzone.db
+    ports:
+      - "8000:8000"
+    volumes:
+      - subzone-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  subzone-data:

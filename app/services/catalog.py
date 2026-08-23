@@ -1,0 +1,578 @@
+from __future__ import annotations
+
+import re
+import threading
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from ..config import Settings
+from ..models import AuditLog, Category, PricingRule, Product
+from ..pricing import (
+    GATEWAY_FEE_ESTIMATED,
+    GATEWAY_FEE_UNKNOWN,
+    PriceBreakdown,
+    calculate_price,
+    calculate_profit,
+    is_gateway_fee_configured,
+    money,
+)
+from ..providers.base import ProviderContractError, SupplierProvider
+from .pricing_settings_service import EffectivePricing, PricingSettingsService
+
+_catalog_sync_lock = threading.Lock()
+
+
+class CatalogSyncLockedError(RuntimeError):
+    """Raised when a catalog sync is requested while another sync is already in progress."""
+    pass
+
+
+@dataclass(frozen=True)
+class CatalogSyncResult:
+    fetched: int
+    updated: int
+    saleable: int
+    unavailable: int
+    markup_value: Decimal
+    markup_type: str
+    min_profit_egp: Decimal
+    gateway_fee_percent: Decimal
+    risk_reserve_egp: Decimal
+    duration_seconds: float = 0.0
+
+    def __int__(self) -> int:
+        return self.updated
+
+    def __eq__(self, other: Any) -> bool:
+        if isinstance(other, int):
+            return self.updated == other
+        return super().__eq__(other)
+
+
+def slugify(value: str) -> str:
+    value = re.sub(r"[^a-zA-Z0-9]+", "-", value.lower()).strip("-")
+    return value or "uncategorized"
+
+
+# ---------------------------------------------------------------------------
+# Override resolution — single source of truth for customer selling price
+# ---------------------------------------------------------------------------
+
+def resolve_final_price(product: Product) -> Decimal:
+    """Return the effective customer selling price for a product.
+
+    Resolution order:
+      1. customer_price_override_egp (non-NULL)  → admin-defined price
+      2. suggested_price (non-NULL)               → pricing-engine calculated price
+      3. customer_price                           → legacy fallback
+
+    This function is the SINGLE SOURCE OF TRUTH for the selling price. It is
+    called by both the catalog sync and the checkout/order services.
+    """
+    if product.customer_price_override_egp is not None:
+        return money(product.customer_price_override_egp)
+    if product.suggested_price is not None:
+        return money(product.suggested_price)
+    return money(product.customer_price)
+
+
+class CatalogService:
+    def __init__(
+        self,
+        db: Session,
+        supplier: SupplierProvider | None = None,
+        settings: Settings | None = None,
+    ) -> None:
+        self.db = db
+        self.supplier = supplier
+        self.settings = settings or Settings()
+
+    # ------------------------------------------------------------------
+    # Effective pricing — always resolved from DB first
+    # ------------------------------------------------------------------
+
+    def _get_effective_pricing(self) -> EffectivePricing:
+        return PricingSettingsService(self.db).get_effective(self.settings)
+
+    def _gateway_fee_type(self, effective: EffectivePricing) -> str:
+        return (
+            GATEWAY_FEE_ESTIMATED
+            if is_gateway_fee_configured(float(effective.gateway_fee_percent), self.settings.gateway_fee_fail_closed)
+            else GATEWAY_FEE_UNKNOWN
+        )
+
+    # ------------------------------------------------------------------
+    # Read helpers
+    # ------------------------------------------------------------------
+
+    def list_categories(self) -> list[Category]:
+        return list(self.db.scalars(select(Category).where(Category.is_active.is_(True)).order_by(Category.name)))
+
+    def list_products(self, category_id: int | None = None) -> list[Product]:
+        query = select(Product).where(
+            Product.is_active.is_(True),
+            Product.availability.is_(True),
+            Product.store_visible.is_(True),
+        ).order_by(Product.display_order.asc(), Product.id.asc())
+        if category_id is not None:
+            query = query.where(Product.category_id == category_id)
+        return list(self.db.scalars(query))
+
+    def list_reorderable_products(self, category_id: int | None = None) -> list[Product]:
+        query = select(Product).where(
+            Product.is_active.is_(True),
+            Product.store_visible.is_(True),
+        ).order_by(Product.display_order.asc(), Product.id.asc())
+        if category_id is not None:
+            query = query.where(Product.category_id == category_id)
+        return list(self.db.scalars(query))
+
+    def reorder_product(
+        self, product_id: int, new_position: int, admin_telegram_id: int | None = None
+    ) -> tuple[Product, list[Product]]:
+        """Move a product to 1-based `new_position` among visible products and renumber with gap=10.
+
+        Returns (target_product, updated_products_list).
+        """
+        target = self.db.get(Product, product_id)
+        if target is None:
+            raise ValueError(f"Product {product_id} not found")
+
+        if not target.store_visible or not target.is_active:
+            raise ValueError("Only visible products can be reordered")
+
+        # Load all visible products in current display order
+        products = list(
+            self.db.scalars(
+                select(Product)
+                .where(Product.is_active.is_(True), Product.store_visible.is_(True))
+                .order_by(Product.display_order.asc(), Product.id.asc())
+            )
+        )
+
+        old_idx = None
+        for idx, p in enumerate(products):
+            if p.id == target.id:
+                old_idx = idx
+                break
+
+        if old_idx is None:
+            raise ValueError("Target product is not in visible products list")
+
+        # Remove from current position
+        products.pop(old_idx)
+
+        # Clamp new_position between 1 and len(products) + 1
+        target_idx = max(0, min(len(products), new_position - 1))
+        products.insert(target_idx, target)
+
+        # Renumber all visible products with gap of 10
+        for idx, prod in enumerate(products):
+            prod.display_order = (idx + 1) * 10
+
+        audit = AuditLog(
+            actor_type="admin",
+            actor_id=str(admin_telegram_id) if admin_telegram_id is not None else "system",
+            event_type="PRODUCT_REORDERED",
+            details={
+                "product_id": target.id,
+                "product_name": target.name,
+                "old_position": old_idx + 1,
+                "new_position": target_idx + 1,
+                "total_visible_products": len(products),
+            },
+        )
+        self.db.add(audit)
+        self.db.commit()
+        return target, products
+
+    def get_product(self, product_id: int) -> Product | None:
+        return self.db.get(Product, product_id)
+
+    # ------------------------------------------------------------------
+    # Pricing breakdown helper (stateless, no DB write)
+    # ------------------------------------------------------------------
+
+    def _compute_breakdown(
+        self,
+        cost: Decimal,
+        cost_usdt: Decimal | None,
+        rate: Decimal | None,
+        effective: EffectivePricing,
+        gateway_fee_type: str,
+        gateway_minimum: Decimal,
+        rule: PricingRule | None = None,
+    ) -> PriceBreakdown:
+        # Product-level PricingRule takes precedence over global settings
+        if rule is not None:
+            rule_type = rule.markup_type
+            rule_value = rule.markup_value
+            fee_p = rule.payment_fee_percent
+            reserve = rule.risk_reserve
+            min_profit = rule.minimum_profit
+        else:
+            rule_type = effective.markup_type
+            rule_value = effective.markup_value
+            fee_p = effective.gateway_fee_percent
+            reserve = effective.risk_reserve
+            min_profit = effective.min_profit
+
+        return calculate_price(
+            supplier_cost=cost,
+            markup_type=rule_type,
+            markup_value=rule_value,
+            payment_fee_percent=fee_p,
+            risk_reserve=reserve,
+            gateway_minimum=gateway_minimum,
+            min_profit=min_profit,
+            gateway_fee_type=gateway_fee_type,
+            supplier_cost_usdt=cost_usdt,
+            exchange_rate=rate,
+        )
+
+    # ------------------------------------------------------------------
+    # Catalog sync
+    # ------------------------------------------------------------------
+
+    def sync(self) -> CatalogSyncResult:
+        if not _catalog_sync_lock.acquire(blocking=False):
+            raise CatalogSyncLockedError("Catalog sync is already running. Please wait for it to finish.")
+        start_time = time.monotonic()
+        try:
+            effective = self._get_effective_pricing()
+            gateway_fee_type = self._gateway_fee_type(effective)
+            gateway_minimum = Decimal(str(self.settings.gateway_minimum_price_egp))
+
+            if self.supplier is None:
+                if not self.settings.supplier_is_configured():
+                    raise ProviderNotConfigured("InsightX API key/base URL are not configured")
+                from ..providers.insightx import InsightXProvider
+                self.supplier = InsightXProvider(self.settings)
+
+            raw_products = self.supplier.get_products()
+            fetched_count = len(raw_products)
+            updated_count = 0
+            saleable_count = 0
+            unavailable_count = 0
+
+            for raw in raw_products:
+                supplier_id = raw.get("supplier_product_id") or raw.get("id") or raw.get("product_id")
+                name = raw.get("name") or raw.get("title")
+                cost_value = raw.get("supplier_cost")
+                if cost_value is None:
+                    cost_value = raw.get("price_usdt") or raw.get("base_price_usdt") or raw.get("price") or raw.get("cost")
+                if supplier_id is None or not name or cost_value is None:
+                    raise ProviderContractError("InsightX product needs id, name, and supplier cost fields")
+                supplier_id = str(supplier_id)
+                source_currency = str(raw.get("currency") or self.settings.default_currency).upper()
+                source_cost = money(cost_value)
+                if source_currency == self.settings.default_currency:
+                    cost = source_cost
+                    cost_usdt = None
+                    rate = None
+                elif source_currency == "USDT" and self.settings.insightx_usdt_to_customer_rate > 0:
+                    rate_decimal = Decimal(str(self.settings.insightx_usdt_to_customer_rate))
+                    cost = money(source_cost * rate_decimal)
+                    cost_usdt = source_cost
+                    rate = rate_decimal
+                else:
+                    raise ProviderContractError(
+                        f"Supplier price currency {source_currency} differs from customer currency {self.settings.default_currency}; "
+                        "configure INSIGHTX_USDT_TO_CUSTOMER_RATE before catalog sync"
+                    )
+                category_name = str(raw.get("category") or raw.get("category_name") or "Digital Products")
+                category = self.db.scalar(select(Category).where(Category.slug == slugify(category_name)))
+                if category is None:
+                    category = Category(slug=slugify(category_name), name=category_name)
+                    self.db.add(category)
+                    self.db.flush()
+                product = self.db.scalar(select(Product).where(Product.supplier_product_id == supplier_id))
+                if product is None:
+                    max_order = self.db.scalar(select(func.max(Product.display_order))) or 0
+                    product = Product(
+                        supplier_product_id=supplier_id,
+                        name=str(name),
+                        supplier_cost=cost,
+                        customer_price=cost,
+                        currency=self.settings.default_currency,
+                        category=category,
+                        display_order=max_order + 10,
+                    )
+                    self.db.add(product)
+                    self.db.flush()
+                rule = self.db.scalar(
+                    select(PricingRule).where(
+                        PricingRule.is_active.is_(True),
+                        (PricingRule.product_id == product.id) | (PricingRule.category_id == category.id),
+                    ).order_by(PricingRule.product_id.desc())
+                )
+                if rule is None and effective.markup_value <= 0:
+                    raise ProviderContractError("Pricing is not configured; refusing to sell at supplier cost")
+
+                available = bool(raw.get("availability", raw.get("available", True)))
+                if raw.get("stock") is not None:
+                    available = bool(available) and int(raw["stock"]) > 0
+
+                # Always compute suggested_price from global settings (or product rule)
+                breakdown = self._compute_breakdown(
+                    cost, cost_usdt, rate, effective, gateway_fee_type, gateway_minimum, rule
+                )
+                suggested = breakdown.customer_price
+                product.suggested_price = suggested
+
+                # Determine final customer_price
+                if product.customer_price_override_egp is not None:
+                    override = money(product.customer_price_override_egp)
+                    # Re-validate override profitability against current settings
+                    override_bd = self._validate_override_price(
+                        override_price=override,
+                        supplier_cost=cost,
+                        effective=effective,
+                        gateway_fee_type=gateway_fee_type,
+                        gateway_minimum=gateway_minimum,
+                        rule=rule,
+                    )
+                    if override_bd is None:
+                        available = False      # override became unprofitable; block until admin resets
+                    customer_price = override
+                else:
+                    customer_price = suggested
+                    if gateway_fee_type == GATEWAY_FEE_UNKNOWN:
+                        available = False
+                    elif not breakdown.is_profitable:
+                        available = False
+
+                product.name = str(raw.get("display_name") or name)
+                product.description = str(raw.get("description")) if raw.get("description") is not None else product.description
+                product.supplier_cost = cost
+                product.customer_price = customer_price
+                product.currency = self.settings.default_currency
+                product.availability = available
+                product.duration = str(raw.get("duration")) if raw.get("duration") is not None else product.duration
+                product.delivery_type = str(raw.get("delivery_type")) if raw.get("delivery_type") is not None else product.delivery_type
+                product.product_metadata = {
+                    **(product.product_metadata or {}),
+                    "supplier_raw": raw,
+                    "supplier_currency": source_currency,
+                    "supplier_source_cost": str(source_cost),
+                    "supplier_source_cost_usdt": str(cost_usdt) if cost_usdt is not None else None,
+                    "exchange_rate_at_sync": str(rate) if rate is not None else None,
+                    "gateway_fee_type_at_sync": gateway_fee_type,
+                }
+                product.is_active = bool(raw.get("is_active", True))
+                product.last_synced_at = datetime.now(UTC)
+                updated_count += 1
+                if product.is_active and product.availability:
+                    saleable_count += 1
+                else:
+                    unavailable_count += 1
+
+            self.db.commit()
+            duration = time.monotonic() - start_time
+            return CatalogSyncResult(
+                fetched=fetched_count,
+                updated=updated_count,
+                saleable=saleable_count,
+                unavailable=unavailable_count,
+                markup_value=effective.markup_value,
+                markup_type=effective.markup_type,
+                min_profit_egp=effective.min_profit,
+                gateway_fee_percent=effective.gateway_fee_percent,
+                risk_reserve_egp=effective.risk_reserve,
+                duration_seconds=round(duration, 2),
+            )
+        finally:
+            _catalog_sync_lock.release()
+
+    # ------------------------------------------------------------------
+    # Admin override management
+    # ------------------------------------------------------------------
+
+    def _validate_override_price(
+        self,
+        override_price: Decimal,
+        supplier_cost: Decimal,
+        effective: EffectivePricing,
+        gateway_fee_type: str,
+        gateway_minimum: Decimal,
+        rule: PricingRule | None = None,
+    ) -> PriceBreakdown | None:
+        """Validate an override price against profitability and gateway floor.
+
+        Returns PriceBreakdown if the override is safe, None otherwise.
+        """
+        fee_p = rule.payment_fee_percent if rule else effective.gateway_fee_percent
+        reserve = rule.risk_reserve if rule else effective.risk_reserve
+        min_profit = rule.minimum_profit if rule else effective.min_profit
+
+        if override_price < gateway_minimum:
+            return None
+
+        gateway_fee_egp = money(override_price * fee_p / Decimal("100"))
+        profit = calculate_profit(override_price, supplier_cost, gateway_fee_egp, reserve)
+        if profit < min_profit:
+            return None
+
+        return PriceBreakdown(
+            supplier_cost=supplier_cost,
+            supplier_cost_usdt=None,
+            exchange_rate=None,
+            payment_fee=gateway_fee_egp,
+            gateway_fee_type=gateway_fee_type,
+            risk_reserve=reserve,
+            desired_margin=override_price - supplier_cost - gateway_fee_egp - reserve,
+            minimum_profitable_price=supplier_cost + gateway_fee_egp + reserve + min_profit,
+            customer_price=override_price,
+            gateway_minimum=gateway_minimum,
+            actual_profit=profit,
+            is_profitable=True,
+            min_profit_required=min_profit,
+        )
+
+    def set_price_override(self, product_id: int, override_price: Decimal) -> tuple[Product, PriceBreakdown]:
+        """Set an admin price override for a product.
+
+        Validates using the current effective pricing settings (DB or .env).
+        Raises ValueError if the override is unprofitable or below gateway minimum.
+        """
+        product = self.db.get(Product, product_id)
+        if product is None:
+            raise ValueError(f"Product {product_id} not found")
+
+        effective = self._get_effective_pricing()
+        gateway_fee_type = self._gateway_fee_type(effective)
+        gateway_minimum = Decimal(str(self.settings.gateway_minimum_price_egp))
+
+        if gateway_fee_type == GATEWAY_FEE_UNKNOWN:
+            raise ValueError("Cannot set price override: payment gateway fee is not configured")
+
+        rule = self.db.scalar(
+            select(PricingRule).where(
+                PricingRule.is_active.is_(True),
+                PricingRule.product_id == product_id,
+            )
+        )
+
+        breakdown = self._validate_override_price(
+            override_price=money(override_price),
+            supplier_cost=product.supplier_cost,
+            effective=effective,
+            gateway_fee_type=gateway_fee_type,
+            gateway_minimum=gateway_minimum,
+            rule=rule,
+        )
+        if breakdown is None:
+            min_p = effective.min_profit
+            raise ValueError(
+                f"Override price {override_price} EGP is unprofitable or below the gateway minimum. "
+                f"Minimum gateway price: {gateway_minimum} EGP. "
+                f"Minimum required profit: {min_p} EGP. "
+                f"Supplier cost: {product.supplier_cost} EGP."
+            )
+
+        product.customer_price_override_egp = money(override_price)
+        product.customer_price = money(override_price)
+        self.db.commit()
+        return product, breakdown
+
+    def clear_price_override(self, product_id: int) -> Product:
+        """Clear an admin price override, reverting to the calculated (suggested) price."""
+        product = self.db.get(Product, product_id)
+        if product is None:
+            raise ValueError(f"Product {product_id} not found")
+
+        product.customer_price_override_egp = None
+        if product.suggested_price is not None:
+            product.customer_price = money(product.suggested_price)
+        self.db.commit()
+        return product
+
+    def get_price_breakdown_for_admin(self, product_id: int) -> dict:
+        """Return a complete admin pricing breakdown for a product.
+
+        ADMIN-ONLY — never expose supplier cost or profit to customers.
+        """
+        product = self.db.get(Product, product_id)
+        if product is None:
+            raise ValueError(f"Product {product_id} not found")
+
+        effective = self._get_effective_pricing()
+        gateway_fee_type = self._gateway_fee_type(effective)
+        fee_percent = effective.gateway_fee_percent
+        reserve = effective.risk_reserve
+        min_profit = effective.min_profit
+        gateway_minimum = Decimal(str(self.settings.gateway_minimum_price_egp))
+
+        final_price = resolve_final_price(product)
+        gateway_fee = money(final_price * fee_percent / Decimal("100"))
+        profit = calculate_profit(final_price, product.supplier_cost, gateway_fee, reserve)
+        margin_pct = (profit / product.supplier_cost * 100) if product.supplier_cost > 0 else Decimal("0")
+
+        return {
+            "product_id": product.id,
+            "product_name": product.name,
+            "supplier_cost_egp": product.supplier_cost,
+            "suggested_price_egp": product.suggested_price,
+            "override_price_egp": product.customer_price_override_egp,
+            "final_customer_price_egp": final_price,
+            "estimated_gateway_fee_egp": gateway_fee,
+            "gateway_fee_type": gateway_fee_type,
+            "risk_reserve_egp": reserve,
+            "expected_profit_egp": profit,
+            "profit_margin_pct": money(margin_pct),
+            "min_profit_required_egp": min_profit,
+            "is_profitable": profit >= min_profit,
+            "override_active": product.customer_price_override_egp is not None,
+            "store_visible": product.store_visible,
+            "supplier_available": product.availability,
+        }
+
+    def set_product_visibility(
+        self, product_id: int, visible: bool, admin_telegram_id: int | None = None
+    ) -> tuple[Product, bool]:
+        """Set manual store visibility for a product and emit an AuditLog entry.
+
+        Returns (product, changed) where changed is False if visibility was already matching.
+        """
+        product = self.db.get(Product, product_id)
+        if product is None:
+            raise ValueError(f"Product {product_id} not found")
+
+        previous_visibility = product.store_visible
+        if previous_visibility == visible:
+            return product, False
+
+        product.store_visible = visible
+        audit = AuditLog(
+            actor_type="admin",
+            actor_id=str(admin_telegram_id) if admin_telegram_id is not None else "system",
+            event_type="PRODUCT_SHOWN" if visible else "PRODUCT_HIDDEN",
+            details={
+                "product_id": product.id,
+                "product_name": product.name,
+                "previous_visibility": previous_visibility,
+                "new_visibility": visible,
+            },
+        )
+        self.db.add(audit)
+        self.db.commit()
+        return product, True
+
+    # ------------------------------------------------------------------
+    # Deprecated — use set_price_override() for new code
+    # ------------------------------------------------------------------
+
+    def set_manual_price(self, product_id: int, price: Decimal) -> Product:
+        product = self.db.get(Product, product_id)
+        if product is None:
+            raise ValueError("Product not found")
+        product.customer_price = money(price)
+        product.product_metadata = {**(product.product_metadata or {}), "manual_price_override": True}
+        self.db.commit()
+        return product

@@ -1,0 +1,367 @@
+from __future__ import annotations
+
+import re
+import threading
+import uuid
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from ..config import Settings
+from ..logging_config import log_event
+from ..models import AuditLog, CheckoutSession, Order, Payment, Product, User
+from ..pricing import (
+    GATEWAY_FEE_ESTIMATED,
+    GATEWAY_FEE_UNKNOWN,
+    calculate_profit,
+    is_gateway_fee_configured,
+    money,
+)
+from ..providers.base import PaymentProvider, ProviderError
+from ..services.catalog import resolve_final_price
+from ..services.pricing_settings_service import PricingSettingsService
+from ..state_machine import OrderStatus, validate_transition
+
+
+class CheckoutError(ValueError):
+    pass
+
+
+def _is_expired(dt: datetime | None) -> bool:
+    if dt is None:
+        return True
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC) < datetime.now(UTC)
+    return dt < datetime.now(UTC)
+
+
+class OrderService:
+    _locks: dict[str, threading.Lock] = {}
+    _locks_guard = threading.Lock()
+
+    def __init__(
+        self,
+        db: Session,
+        settings: Settings,
+        supplier_provider: SupplierProvider | None = None,
+    ) -> None:
+        self.db = db
+        self.settings = settings
+        self.supplier_provider = supplier_provider
+
+    @classmethod
+    def _lock_for(cls, key: str) -> threading.Lock:
+        with cls._locks_guard:
+            return cls._locks.setdefault(key, threading.Lock())
+
+    def upsert_user(self, telegram_user_id: int, username: str | None, first_name: str | None, last_name: str | None, language_code: str | None) -> User:
+        user = self.db.scalar(select(User).where(User.telegram_user_id == telegram_user_id))
+        now = datetime.now(UTC)
+        if user is None:
+            user = User(telegram_user_id=telegram_user_id, username=username, first_name=first_name, last_name=last_name, language_code=language_code, registered_at=now, last_activity_at=now)
+            self.db.add(user)
+        else:
+            user.username = username
+            user.first_name = first_name
+            user.last_name = last_name
+            user.language_code = language_code
+            user.last_activity_at = now
+        self.db.commit()
+        return user
+
+    # ------------------------------------------------------------------
+    # Profitability guard
+    # Profitability and Availability guards
+    # ------------------------------------------------------------------
+
+    def _assert_gateway_fee_configured(self) -> None:
+        """Fail closed when gateway fee is unconfigured.
+
+        Reads from the effective pricing settings (DB first, then .env) so that
+        admin changes via Telegram commands are picked up without a restart.
+        """
+        effective = PricingSettingsService(self.db).get_effective(self.settings)
+        fail_closed = self.settings.gateway_fee_fail_closed
+        if not is_gateway_fee_configured(float(effective.gateway_fee_percent), fail_closed):
+            raise CheckoutError(
+                "Payment gateway fee is not configured (PAYMENT_GATEWAY_FEE_PERCENT=0). "
+                "Configure an estimated gateway fee before enabling sales. "
+                "This is an ESTIMATED fee — the Sha7nawy API does not expose the actual fee."
+            )
+
+    def _assert_product_profitable(self, product: Product, quantity: int) -> None:
+        """Block checkout if the product cannot be sold profitably.
+
+        Uses resolve_final_price() so that admin price overrides are correctly
+        included in the profitability check. Reads effective pricing from DB so
+        admin changes via Telegram commands are honoured without restart.
+        """
+        effective = PricingSettingsService(self.db).get_effective(self.settings)
+        final_price = resolve_final_price(product)
+        amount = money(final_price * quantity)
+        supplier_cost = money(product.supplier_cost * quantity)
+        payment_fee = money(amount * effective.gateway_fee_percent / Decimal("100"))
+        risk_reserve = money(effective.risk_reserve * quantity)
+        profit = calculate_profit(amount, supplier_cost, payment_fee, risk_reserve)
+        min_profit = money(effective.min_profit)
+        if profit < min_profit:
+            raise CheckoutError(
+                "This product cannot currently be sold at the required profit margin. "
+                "Please contact support."
+            )
+        gateway_min = money(self.settings.gateway_minimum_price_egp)
+        if final_price < gateway_min:
+            raise CheckoutError(
+                f"Product price {final_price} {product.currency} is below the "
+                f"payment gateway minimum of {gateway_min} {product.currency}."
+            )
+
+    def _calculate_required_supplier_cost_usdt(self, product: Product, quantity: int) -> Decimal | None:
+        """Compute the required supplier cost in USDT for the given product and quantity."""
+        meta = product.product_metadata or {}
+        if meta.get("supplier_currency") == "USDT" and meta.get("supplier_source_cost"):
+            try:
+                return money(Decimal(str(meta["supplier_source_cost"])) * quantity)
+            except (ValueError, TypeError):
+                pass
+        if self.settings.insightx_usdt_to_customer_rate > 0:
+            return money((product.supplier_cost * quantity) / Decimal(str(self.settings.insightx_usdt_to_customer_rate)))
+        return None
+
+    def _assert_supplier_balance_available(
+        self, product: Product, quantity: int, supplier_provider: SupplierProvider | None = None
+    ) -> None:
+        """Pre-flight check: verify supplier capacity (balance & stock) before accepting checkout or payment."""
+        if not self.settings.preflight_supplier_balance_check or not self.settings.supplier_is_configured():
+            return
+
+        from .capacity import SupplierCapacityService
+        capacity_svc = SupplierCapacityService(self.db, self.settings, supplier_provider=supplier_provider or self.supplier_provider)
+        capacity = capacity_svc.get_product_capacity(product, live=True)
+
+        if not capacity.is_purchasable or capacity.available_quantity < quantity:
+            if capacity.available_quantity <= 0:
+                raise CheckoutError(
+                    "This product is temporarily out of stock or unavailable for instant delivery. "
+                    "Please try again shortly or contact support."
+                )
+            raise CheckoutError(
+                f"Requested quantity ({quantity}) exceeds available supplier capacity ({capacity.available_quantity}). "
+                f"Maximum available is {capacity.available_quantity}."
+            )
+
+    def start_checkout(
+        self,
+        telegram_user_id: int,
+        product_id: int,
+        quantity: int = 1,
+        supplier_provider: SupplierProvider | None = None,
+    ) -> CheckoutSession:
+        max_qty = self.settings.max_product_quantity
+        if quantity < 1 or quantity > max_qty:
+            raise CheckoutError(f"Quantity must be between 1 and {max_qty}")
+        product = self.db.get(Product, product_id)
+        if product is None or not product.is_active or not product.availability or not product.store_visible:
+            raise CheckoutError("This product is currently unavailable")
+        # Profitability gate — fail closed on unconfigured gateway fee
+        self._assert_gateway_fee_configured()
+        self._assert_product_profitable(product, quantity)
+        # Pre-flight supplier balance check
+        self._assert_supplier_balance_available(product, quantity, supplier_provider)
+        active = list(self.db.scalars(select(CheckoutSession).where(CheckoutSession.telegram_user_id == telegram_user_id, CheckoutSession.state == "ACTIVE")))
+        for session in active:
+            session.state = "ABANDONED"
+        session = CheckoutSession(id=uuid.uuid4().hex, telegram_user_id=telegram_user_id, product_id=product_id, quantity=quantity, expires_at=datetime.now(UTC) + timedelta(minutes=20))
+        self.db.add(session)
+        self.db.commit()
+        return session
+
+    def set_checkout_payment_details(self, session_id: str, method: str) -> CheckoutSession:
+        if method not in {"vf_cash", "or_cash", "et_cash"}:
+            raise CheckoutError("Unsupported wallet method")
+        session = self.db.get(CheckoutSession, session_id)
+        if session is None or session.state != "ACTIVE" or _is_expired(session.expires_at):
+            raise CheckoutError("Checkout session expired; please start again")
+        session.wallet_method = method
+        self.db.commit()
+        return session
+
+    def create_order_from_checkout(
+        self,
+        session_id: str,
+        wallet_number: str,
+        supplier_provider: SupplierProvider | None = None,
+    ) -> Order:
+        lock = self._lock_for(session_id)
+        with lock:
+            session = self.db.scalar(select(CheckoutSession).where(CheckoutSession.id == session_id).with_for_update())
+            if session is None:
+                raise CheckoutError("Checkout session not found")
+            existing_order = self.db.scalar(select(Order).where(Order.checkout_session_id == session.id))
+            if existing_order is not None:
+                return existing_order
+            if session.state != "ACTIVE" or _is_expired(session.expires_at):
+                raise CheckoutError("Checkout session expired; please start again")
+            if not session.wallet_method:
+                raise CheckoutError("Choose a wallet and enter its number first")
+            if not re.fullmatch(r"\d{11}", wallet_number):
+                raise CheckoutError("Wallet number must be 11 digits")
+            product = self.db.get(Product, session.product_id)
+            if product is None or not product.is_active or not product.availability:
+                raise CheckoutError("This product is currently unavailable")
+            user = self.db.scalar(select(User).where(User.telegram_user_id == session.telegram_user_id))
+            if user is None:
+                raise CheckoutError("User registration is required")
+
+            # Re-validate profitability at order creation time (detects drift between start_checkout and here)
+            self._assert_gateway_fee_configured()
+            self._assert_product_profitable(product, session.quantity)
+            # Re-validate supplier balance at order creation time
+            self._assert_supplier_balance_available(product, session.quantity, supplier_provider)
+
+            # --- Compute and snapshot all financial values ---
+            # Use resolve_final_price() so admin overrides are captured correctly.
+            # Read effective pricing from DB so admin changes via Telegram commands
+            # are honoured without restarting the bot.
+            effective = PricingSettingsService(self.db).get_effective(self.settings)
+            final_price = resolve_final_price(product)
+            amount = money(final_price * session.quantity)
+            supplier_cost = money(product.supplier_cost * session.quantity)
+            payment_fee = money(amount * effective.gateway_fee_percent / Decimal("100"))
+            risk_reserve = money(effective.risk_reserve * session.quantity)
+
+            # Read USDT snapshot from product metadata if available
+            meta = product.product_metadata or {}
+            supplier_cost_usdt: Decimal | None = None
+            exchange_rate_snapshot: Decimal | None = None
+            if meta.get("supplier_currency") == "USDT" and meta.get("supplier_source_cost"):
+                try:
+                    supplier_cost_usdt = money(meta["supplier_source_cost"])
+                    if self.settings.insightx_usdt_to_customer_rate > 0:
+                        exchange_rate_snapshot = money(self.settings.insightx_usdt_to_customer_rate)
+                except (ValueError, TypeError):
+                    pass
+
+            order = Order(
+                internal_order_id=f"SUBZ-{datetime.now(UTC):%Y%m%d}-{uuid.uuid4().hex[:8].upper()}",
+                user_id=user.id,
+                product_id=product.id,
+                checkout_session_id=session.id,
+                quantity=session.quantity,
+                status=OrderStatus.PENDING_PAYMENT.value,
+                customer_price=final_price,
+                customer_amount=amount,
+                supplier_cost=supplier_cost,
+                payment_fee=payment_fee,
+                risk_reserve=risk_reserve,
+                gross_profit=money(amount - supplier_cost),
+                net_profit=calculate_profit(amount, supplier_cost, payment_fee, risk_reserve),
+                currency=product.currency,
+                # Financial snapshot columns — captured once, never recalculated
+                supplier_cost_usdt=supplier_cost_usdt,
+                exchange_rate_snapshot=exchange_rate_snapshot,
+                supplier_cost_egp=supplier_cost,
+                gateway_fee_egp=payment_fee,
+                risk_reserve_egp=risk_reserve,
+                customer_price_egp=amount,
+                profit_egp=calculate_profit(amount, supplier_cost, payment_fee, risk_reserve),
+            )
+            self.db.add(order)
+            self.db.flush()
+            self.db.add(Payment(
+                order_id=order.id,
+                idempotency_key=order.internal_order_id,
+                amount=amount,
+                currency=product.currency,
+                wallet_method=session.wallet_method,
+                wallet_number_last4=wallet_number[-4:],
+                status="PENDING",
+            ))
+            session.state = "ORDER_CREATED"
+            self.db.add(AuditLog(order_id=order.id, actor_type="telegram", actor_id=str(user.telegram_user_id), event_type="ORDER_CREATED", from_state=None, to_state=order.status, details={"quantity": order.quantity}))
+            self.db.commit()
+            log_event(__import__("logging").getLogger(__name__), "ORDER_CREATED", order_id=order.internal_order_id, telegram_user_id=user.telegram_user_id)
+            return order
+
+    def create_payment_request(self, order_id: int, wallet_number: str, provider: PaymentProvider) -> tuple[Order, Payment, str]:
+        with self._lock_for(f"payment:{order_id}"):
+            return self._create_payment_request(order_id, wallet_number, provider)
+
+    def _create_payment_request(self, order_id: int, wallet_number: str, provider: PaymentProvider) -> tuple[Order, Payment, str]:
+        if not re.fullmatch(r"\d{11}", wallet_number):
+            raise CheckoutError("Wallet number must be 11 digits")
+        order = self.db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+        if order is None or order.payment is None:
+            raise CheckoutError("Order/payment not found")
+        payment = order.payment
+        if payment.gateway_transaction_id:
+            return order, payment, "Payment request already created. Await confirmation."
+        if payment.amount < self.settings.payment_gateway_min_amount or payment.amount > self.settings.payment_gateway_max_amount:
+            raise CheckoutError(f"Payment amount must be between {self.settings.payment_gateway_min_amount} and {self.settings.payment_gateway_max_amount} {payment.currency}")
+        if order.status == OrderStatus.PENDING_PAYMENT.value:
+            self._transition(order, OrderStatus.PAYMENT_CREATED, "system", "PAYMENT_CREATED")
+        try:
+            webhook_url = f"{self.settings.public_webhook_base_url.rstrip('/')}/webhooks/payment" if self.settings.public_webhook_base_url else ""
+            result = provider.create_payment(wallet_number=wallet_number, amount=payment.amount, method=payment.wallet_method, client=str(order.user.telegram_user_id), details=f"Subzone order {order.internal_order_id}", webhook_url=webhook_url)
+            if money(result.amount) != money(payment.amount):
+                raise ProviderError("Payment gateway returned an amount different from the order")
+            payment.gateway_transaction_id = result.transaction_id
+            payment.gateway_reference = result.reference
+            payment.provider_status = result.status
+            payment.raw_response = result.raw
+            payment.status = "PENDING" if result.status != "completed" else "COMPLETED"
+            target = OrderStatus.PAYMENT_PENDING if result.status != "completed" else OrderStatus.PAYMENT_CONFIRMED
+            if order.status != target.value:
+                self._transition(order, target, "system", "PAYMENT_CREATED")
+            self.db.commit()
+            return order, payment, result.message
+        except Exception as exc:
+            order.failure_reason = str(exc)[:1000]
+            if order.status in {OrderStatus.PAYMENT_CREATED.value, OrderStatus.PENDING_PAYMENT.value}:
+                self._transition(order, OrderStatus.FAILED, "system", "PAYMENT_CREATED")
+            self.db.commit()
+            raise
+
+    def cancel_payment_request(self, order_id: int, telegram_user_id: int) -> tuple[Order, str]:
+        with self._lock_for(f"payment:{order_id}"):
+            order = self.db.scalar(select(Order).where(Order.id == order_id).with_for_update())
+            if order is None or order.user is None or order.user.telegram_user_id != telegram_user_id:
+                raise CheckoutError("Order not found")
+            if order.status in {
+                OrderStatus.PAYMENT_CONFIRMED.value,
+                OrderStatus.FULFILLMENT_PENDING.value,
+                OrderStatus.FULFILLMENT_PROCESSING.value,
+                OrderStatus.FULFILLED.value,
+            }:
+                raise CheckoutError("Payment has already been confirmed and cannot be cancelled.")
+            if order.status == OrderStatus.CANCELLED.value:
+                return order, "Payment request is already cancelled."
+            if order.status not in {
+                OrderStatus.PENDING_PAYMENT.value,
+                OrderStatus.PAYMENT_CREATED.value,
+                OrderStatus.PAYMENT_PENDING.value,
+            }:
+                raise CheckoutError("This order cannot be cancelled in its current state.")
+
+            self._transition(order, OrderStatus.CANCELLED, str(telegram_user_id), "PAYMENT_CANCELLED")
+            if order.payment:
+                order.payment.status = "CANCELLED"
+                order.payment.provider_status = "cancelled_by_user"
+            if order.checkout_session_id:
+                session = self.db.get(CheckoutSession, order.checkout_session_id)
+                if session:
+                    session.state = "CANCELLED"
+            self.db.commit()
+            log_event(__import__("logging").getLogger(__name__), "PAYMENT_CANCELLED", order_id=order.internal_order_id, telegram_user_id=telegram_user_id)
+            return order, "Payment request cancelled successfully."
+
+    def _transition(self, order: Order, target: OrderStatus, actor_id: str, event_type: str) -> None:
+        old = order.status
+        if old == target.value:
+            return
+        validate_transition(old, target)
+        order.status = target.value
+        self.db.add(AuditLog(order_id=order.id, actor_type="system", actor_id=actor_id, event_type=event_type, from_state=old, to_state=target.value))

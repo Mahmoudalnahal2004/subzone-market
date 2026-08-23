@@ -1,0 +1,25 @@
+.env
+.env.*
+!.env.example
+*.db
+*.sqlite3
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+dist/
+build/
+*.py[cod]
+telegram_bot/*credentials*.txt
+telegram_bot/*API KEY*.txt
+telegram_bot/*token*.txt
+*.log
+# Secrets / credentials
+telegram_bot_credentials/
+*.pem
+*.key
+*credentials*.txt
+*token*.txt
+*API_KEY*.txt

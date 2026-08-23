@@ -1,0 +1,17 @@
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+*.db
+*.sqlite3
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+*.log
+telegram_bot/*credentials*.txt
+telegram_bot/*API KEY*.txt
+telegram_bot/*token*.txt
+telegram_bot/*.postman_collection.json
+tests/

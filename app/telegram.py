@@ -1,0 +1,1736 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+import time
+from decimal import Decimal
+from typing import Any
+
+import httpx
+from sqlalchemy import select
+
+from .config import Settings
+from .db import SessionLocal
+from .models import Category, CheckoutSession, Order, Product, User
+from .pricing import money
+from .providers.insightx import InsightXProvider
+from .providers.payment_gateway import Sha7nawyPaymentProvider
+from .services.capacity import SupplierCapacityService
+from .services.catalog import CatalogService, CatalogSyncLockedError, resolve_final_price
+from .services.orders import CheckoutError, OrderService
+from .services.pricing_settings_service import PricingSettingsService
+from .state_machine import OrderStatus
+from .telegram_icons import get_product_custom_emoji_id
+
+logger = logging.getLogger(__name__)
+
+ADMIN_PAGE_SIZE = 8
+CATALOG_PAGE_SIZE = 5
+
+
+def validate_admin_price_input(raw_text: str) -> Decimal:
+    """Validate user input for price change.
+
+    Accepts standard numeric decimal strings (e.g. '800', '800.00', '799.50', '0').
+    Rejects negative numbers, excessive decimal places (>2), letters, commas, or empty input.
+    """
+    text = str(raw_text or "").strip()
+    if not text:
+        raise ValueError("Price cannot be empty.")
+    if "," in text or " " in text or any(ch.isalpha() for ch in text):
+        raise ValueError("Invalid price format. Send numbers only (e.g. 800 or 799.50).")
+    try:
+        val = Decimal(text)
+    except Exception as exc:
+        raise ValueError("Invalid price format. Use numbers and optional decimal point.") from exc
+    if val < Decimal("0"):
+        raise ValueError("Price cannot be negative.")
+    if val.as_tuple().exponent < -2:
+        raise ValueError("Price cannot have more than 2 decimal places.")
+    return money(val)
+
+
+PUBLIC_BOT_COMMANDS: list[dict[str, str]] = [
+    {"command": "start", "description": "Open SubZone Store"},
+    {"command": "store", "description": "Browse products"},
+    {"command": "orders", "description": "My orders"},
+    {"command": "payments", "description": "Payment methods"},
+    {"command": "offers", "description": "Promotions"},
+    {"command": "account", "description": "My account"},
+    {"command": "support", "description": "Contact support"},
+    {"command": "help", "description": "Help"},
+]
+
+ADMIN_BOT_COMMANDS: list[dict[str, str]] = PUBLIC_BOT_COMMANDS + [
+    {"command": "pricing", "description": "View pricing settings"},
+    {"command": "changeprice", "description": "Change product price"},
+    {"command": "hideproduct", "description": "Hide product from customer store"},
+    {"command": "showproduct", "description": "Show product in customer store"},
+    {"command": "setmarkup", "description": "Set default markup percentage"},
+    {"command": "setminprofit", "description": "Set minimum profit"},
+    {"command": "setgatewayfee", "description": "Set estimated gateway fee"},
+    {"command": "setriskreserve", "description": "Set risk reserve"},
+    {"command": "setprice", "description": "Set product selling price"},
+    {"command": "clearprice", "description": "Remove product price override"},
+    {"command": "priceinfo", "description": "View product pricing details"},
+    {"command": "sync", "description": "Sync product catalog"},
+]
+
+
+class TelegramApiError(RuntimeError):
+    pass
+
+
+class TelegramClient:
+    def __init__(self, settings: Settings) -> None:
+        if not settings.telegram_bot_token:
+            raise TelegramApiError("Telegram bot token is not configured")
+        self.settings = settings
+        self.base_url = f"https://api.telegram.org/bot{settings.telegram_bot_token}"
+        self.client = httpx.Client(timeout=35)
+
+    def _call(self, method: str, data: dict[str, Any]) -> Any:
+        try:
+            response = self.client.post(f"{self.base_url}/{method}", json=data)
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise TelegramApiError("Telegram API request failed") from exc
+        if not payload.get("ok"):
+            raise TelegramApiError(f"Telegram API rejected {method}: {payload.get('description')}")
+        return payload.get("result")
+
+    def send_message(self, telegram_user_id: int, text: str, reply_markup: dict | None = None) -> Any:
+        data: dict[str, Any] = {"chat_id": telegram_user_id, "text": text}
+        if reply_markup:
+            data["reply_markup"] = reply_markup
+        return self._call("sendMessage", data)
+
+    def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None) -> Any:
+        data: dict[str, Any] = {"chat_id": chat_id, "message_id": message_id, "text": text}
+        if reply_markup:
+            data["reply_markup"] = reply_markup
+        return self._call("editMessageText", data)
+
+    def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> Any:
+        data: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            data["text"] = text
+        return self._call("answerCallbackQuery", data)
+
+    def get_updates(self, offset: int | None = None) -> list[dict[str, Any]]:
+        data: dict[str, Any] = {"timeout": self.settings.telegram_poll_timeout_seconds, "allowed_updates": ["message", "callback_query"]}
+        if offset is not None:
+            data["offset"] = offset
+        try:
+            response = self.client.post(f"{self.base_url}/getUpdates", json=data, timeout=self.settings.telegram_poll_timeout_seconds + 10)
+            payload = response.json()
+        except (httpx.HTTPError, ValueError) as exc:
+            raise TelegramApiError("Telegram polling failed") from exc
+        if not payload.get("ok"):
+            raise TelegramApiError(f"Telegram polling was rejected: {payload.get('description')}")
+        return payload.get("result") or []
+
+    def set_my_commands(self, commands: list[dict[str, str]], scope: dict[str, Any] | None = None) -> bool:
+        data: dict[str, Any] = {"commands": commands}
+        if scope:
+            data["scope"] = scope
+        return bool(self._call("setMyCommands", data))
+
+    def get_my_commands(self, scope: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+        data: dict[str, Any] = {}
+        if scope:
+            data["scope"] = scope
+        return self._call("getMyCommands", data) or []
+
+    def set_chat_menu_button(self, chat_id: int | None = None, menu_button: dict[str, Any] | None = None) -> bool:
+        data: dict[str, Any] = {"menu_button": menu_button or {"type": "commands"}}
+        if chat_id is not None:
+            data["chat_id"] = chat_id
+        return bool(self._call("setChatMenuButton", data))
+
+    def get_chat_menu_button(self, chat_id: int | None = None) -> dict[str, Any]:
+        data: dict[str, Any] = {}
+        if chat_id is not None:
+            data["chat_id"] = chat_id
+        return self._call("getChatMenuButton", data) or {}
+
+
+def configure_bot_commands(settings: Settings, client: TelegramClient | None = None) -> dict[str, Any]:
+    """Bootstrap function to configure Telegram command menus and chat menu button.
+
+    Executed once during application startup (not inside the polling loop).
+    1. Registers default public commands for normal customers.
+    2. Registers admin commands for each configured admin in ADMIN_TELEGRAM_IDS.
+    3. Configures the default chat Menu Button to open the command menu.
+    """
+    if not settings.telegram_bot_token:
+        return {
+            "configured": False,
+            "public_commands_registered": False,
+            "admin_commands_registered": False,
+            "admin_scopes_count": 0,
+            "menu_button_configured": False,
+            "errors": ["No bot token configured"],
+        }
+
+    tg_client = client or TelegramClient(settings)
+    report: dict[str, Any] = {
+        "configured": True,
+        "public_commands_registered": False,
+        "admin_commands_registered": False,
+        "admin_scopes_count": 0,
+        "menu_button_configured": False,
+        "errors": [],
+    }
+
+    # 1. Register Public Commands (Default Scope)
+    try:
+        tg_client.set_my_commands(PUBLIC_BOT_COMMANDS, scope={"type": "default"})
+        report["public_commands_registered"] = True
+    except Exception as exc:
+        logger.warning("telegram_public_commands_registration_failed: %s", exc)
+        report["errors"].append(f"Public commands: {exc}")
+
+    # 2. Register Admin Commands for each admin Telegram ID
+    admin_ids = settings.admin_telegram_ids or []
+    admin_success = 0
+    for admin_id in admin_ids:
+        try:
+            tg_client.set_my_commands(
+                ADMIN_BOT_COMMANDS,
+                scope={"type": "chat", "chat_id": admin_id},
+            )
+            admin_success += 1
+        except Exception as exc:
+            logger.warning("telegram_admin_commands_registration_failed for %s: %s", admin_id, exc)
+            report["errors"].append(f"Admin command scope for {admin_id}: {exc}")
+
+    report["admin_commands_registered"] = (admin_success == len(admin_ids)) if admin_ids else False
+    report["admin_scopes_count"] = admin_success
+
+    # 3. Configure Chat Menu Button (Default: opens commands menu)
+    try:
+        tg_client.set_chat_menu_button(menu_button={"type": "commands"})
+        report["menu_button_configured"] = True
+    except Exception as exc:
+        logger.warning("telegram_menu_button_configuration_failed: %s", exc)
+        report["errors"].append(f"Menu button: {exc}")
+
+    return report
+
+
+def keyboard(rows: list[list[Any]]) -> dict[str, list[list[dict[str, Any]]]]:
+    built_rows: list[list[dict[str, Any]]] = []
+    for row in rows:
+        built_row: list[dict[str, Any]] = []
+        for btn in row:
+            if isinstance(btn, dict):
+                built_row.append(btn)
+            elif isinstance(btn, tuple):
+                text = btn[0]
+                data = btn[1]
+                btn_dict: dict[str, Any] = {"text": text, "callback_data": data}
+                if len(btn) >= 3 and btn[2]:
+                    btn_dict["icon_custom_emoji_id"] = str(btn[2])
+                built_row.append(btn_dict)
+        built_rows.append(built_row)
+    return {"inline_keyboard": built_rows}
+
+
+class TelegramBot:
+    def __init__(self, settings: Settings, client: TelegramClient, db_factory: Any | None = None) -> None:
+        self.settings = settings
+        self.client = client
+        self.db_factory = db_factory or SessionLocal
+        self._admin_states: dict[int, dict[str, Any]] = {}
+
+    def handle_update(self, update: dict[str, Any]) -> None:
+        if update.get("callback_query"):
+            self._handle_callback(update["callback_query"])
+            return
+        message = update.get("message") or {}
+        user = message.get("from") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        if not chat_id or not user.get("id"):
+            return
+        db = self.db_factory()
+        should_close = (self.db_factory is SessionLocal)
+        try:
+            orders = OrderService(db, self.settings)
+            orders.upsert_user(user["id"], user.get("username"), user.get("first_name"), user.get("last_name"), user.get("language_code"))
+            text = str(message.get("text") or "").strip()
+            if text.startswith("/"):
+                self._handle_command(db, chat_id, user, text)
+            elif text:
+                self._handle_text(db, chat_id, user, text)
+        except CheckoutError as exc:
+            self.client.send_message(chat_id, f"⚠️ {exc}", keyboard([[('🛍️ Store', 'store')]]))
+        except Exception:
+            logger.exception("telegram_update_failed")
+            self.client.send_message(chat_id, "⚠️ Something went wrong. Please try again or contact Support.", keyboard([[('📞 Support', 'support')]]))
+        finally:
+            if should_close:
+                db.close()
+
+    def _is_admin(self, telegram_user_id: int) -> bool:
+        raw_ids = self.settings.admin_telegram_ids or []
+        if isinstance(raw_ids, str):
+            admin_ids = [int(x.strip()) for x in raw_ids.split(",") if x.strip().isdigit()]
+        elif isinstance(raw_ids, (list, set, tuple)):
+            admin_ids = [int(x) for x in raw_ids if str(x).isdigit()]
+        else:
+            admin_ids = []
+        return telegram_user_id in admin_ids
+
+    def _handle_command(self, db, chat_id: int, user: dict, text: str) -> None:
+        uid = user["id"]
+        parts = text.split()
+        cmd = parts[0].lower() if parts else ""
+
+        # Invalidate any lingering admin price state upon receiving any command other than price commands
+        if cmd not in {"/changeprice", "/setprice"}:
+            self._admin_states.pop(uid, None)
+
+        # --- Customer navigation commands ---
+        if cmd in {"/start", "/store", "/menu", "/home"}:
+            self._show_store(chat_id, db)
+        elif cmd in {"/orders", "/myorders"}:
+            self._show_orders(chat_id, db, uid)
+        elif cmd in {"/payments", "/wallet"}:
+            self._show_payments(chat_id)
+        elif cmd in {"/offers", "/promotions"}:
+            self._show_offers(chat_id)
+        elif cmd in {"/account", "/profile"}:
+            self._show_account(chat_id, db, user)
+        elif cmd in {"/support", "/help"}:
+            self._show_support(chat_id)
+
+        # --- Admin pricing and catalog commands ---
+        elif cmd == "/pricing" and self._is_admin(uid):
+            ps = PricingSettingsService(db)
+            info = ps.describe(self.settings)
+            source_label = "💾 DB" if info["source"] == "database" else "📦 .env defaults"
+            last_updated = info["last_updated_at"].strftime("%Y-%m-%d %H:%M UTC") if info["last_updated_at"] else "never"
+            markup_label = f"{info['markup_value']}% ({info['markup_type']})"
+            self.client.send_message(
+                chat_id,
+                f"📊 Global Pricing Settings [{source_label}]\n"
+                f"━━━━━━━━━━━━━━\n"
+                f"Default Markup:        {markup_label}\n"
+                f"Minimum Profit:        {info['min_profit_egp']} EGP\n"
+                f"Est. Gateway Fee:      {info['estimated_gateway_fee_percent']}% (ESTIMATED)\n"
+                f"Risk Reserve:          {info['risk_reserve_egp']} EGP\n"
+                f"━━━━━━━━━━━━━━\n"
+                f"Last updated: {last_updated}\n"
+                f"Updated by: {info['last_updated_by']}\n\n"
+                f"Commands:\n"
+                f"/setmarkup <pct> | /setminprofit <egp>\n"
+                f"/setgatewayfee <pct> | /setriskreserve <egp>\n"
+                f"/setprice <id> <egp> | /priceinfo <id>"
+            )
+        elif cmd == "/setmarkup" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /setmarkup <percent>\nExample: /setmarkup 20")
+                return
+            try:
+                value = Decimal(parts[1])
+            except Exception:
+                self.client.send_message(chat_id, "Invalid value. Use a decimal number (e.g. 20 or 15.5).")
+                return
+            try:
+                PricingSettingsService(db).update(uid, markup_percent=value, settings=self.settings)
+                self.client.send_message(chat_id, f"✅ Default markup set to {value}%\n\nFuture catalog sync will use this markup. Historical orders are unchanged.")
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/setminprofit" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /setminprofit <egp>\nExample: /setminprofit 50")
+                return
+            try:
+                value = Decimal(parts[1])
+            except Exception:
+                self.client.send_message(chat_id, "Invalid value. Use a decimal number (e.g. 50).")
+                return
+            try:
+                PricingSettingsService(db).update(uid, min_profit_egp=value, settings=self.settings)
+                self.client.send_message(chat_id, f"✅ Minimum profit set to {value} EGP\n\nProducts priced below this profit will be blocked from checkout. Historical orders are unchanged.")
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/setgatewayfee" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /setgatewayfee <percent>\nExample: /setgatewayfee 2")
+                return
+            try:
+                value = Decimal(parts[1])
+            except Exception:
+                self.client.send_message(chat_id, "Invalid value. Use a decimal number (e.g. 2 or 2.5).")
+                return
+            try:
+                PricingSettingsService(db).update(uid, gateway_fee_percent=value, settings=self.settings)
+                self.client.send_message(chat_id, f"✅ ESTIMATED gateway fee set to {value}%\n\n⚠️ This is an operational ESTIMATE. The Sha7nawy API does not publish an official fee rate. Historical orders are unchanged.")
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/setriskreserve" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /setriskreserve <egp>\nExample: /setriskreserve 5")
+                return
+            try:
+                value = Decimal(parts[1])
+            except Exception:
+                self.client.send_message(chat_id, "Invalid value. Use a decimal number (e.g. 0 or 5).")
+                return
+            try:
+                PricingSettingsService(db).update(uid, risk_reserve_egp=value, settings=self.settings)
+                self.client.send_message(chat_id, f"✅ Risk reserve set to {value} EGP per unit\n\nFuture pricing will include this reserve. Historical orders are unchanged.")
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/setprice" and self._is_admin(uid):
+            if len(parts) != 3:
+                self.client.send_message(chat_id, "Usage: /setprice <product_id> <price_egp>")
+                return
+            try:
+                pid, price = int(parts[1]), Decimal(parts[2])
+            except (ValueError, TypeError):
+                self.client.send_message(chat_id, "Invalid product_id or price. Use integers/decimals.")
+                return
+            catalog = CatalogService(db, InsightXProvider(self.settings), self.settings)
+            try:
+                product, bd = catalog.set_price_override(pid, price)
+                self.client.send_message(
+                    chat_id,
+                    f"✅ Price override set\n\n"
+                    f"Product: {product.name}\n"
+                    f"Supplier Cost:      {product.supplier_cost} EGP\n"
+                    f"Suggested Price:    {product.suggested_price or 'N/A'} EGP\n"
+                    f"Manual Override:    {price} EGP\n"
+                    f"Final Price:        {price} EGP\n"
+                    f"Est. Gateway Fee:   {bd.payment_fee} EGP\n"
+                    f"Expected Profit:    {bd.actual_profit} EGP"
+                )
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/clearprice" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /clearprice <product_id>")
+                return
+            try:
+                pid = int(parts[1])
+            except ValueError:
+                self.client.send_message(chat_id, "Invalid product_id.")
+                return
+            catalog = CatalogService(db, InsightXProvider(self.settings), self.settings)
+            try:
+                product = catalog.clear_price_override(pid)
+                final = resolve_final_price(product)
+                self.client.send_message(
+                    chat_id,
+                    f"✅ Override cleared\n\n"
+                    f"Product: {product.name}\n"
+                    f"Reverted to calculated price: {final} EGP"
+                )
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/priceinfo" and self._is_admin(uid):
+            if len(parts) != 2:
+                self.client.send_message(chat_id, "Usage: /priceinfo <product_id>")
+                return
+            try:
+                pid = int(parts[1])
+            except ValueError:
+                self.client.send_message(chat_id, "Invalid product_id.")
+                return
+            catalog = CatalogService(db, InsightXProvider(self.settings), self.settings)
+            try:
+                info = catalog.get_price_breakdown_for_admin(pid)
+                override_line = f"Manual Override:    {info['override_price_egp']} EGP" if info['override_active'] else "Manual Override:    (none — using suggested)"
+                profit_ok = "✅" if info['is_profitable'] else "❌"
+                supp_avail = "Available" if info.get('supplier_available', True) else "Unavailable"
+                store_vis = "Visible" if info.get('store_visible', True) else "Hidden"
+                self.client.send_message(
+                    chat_id,
+                    f"📊 Price Breakdown — #{pid}\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"Product: {info['product_name']}\n"
+                    f"Supplier Avail:     {supp_avail}\n"
+                    f"Store Visibility:   {store_vis}\n"
+                    f"Supplier Cost:      {info['supplier_cost_egp']} EGP\n"
+                    f"Suggested Price:    {info['suggested_price_egp'] or 'N/A'} EGP\n"
+                    f"{override_line}\n"
+                    f"Final Price:        {info['final_customer_price_egp']} EGP\n"
+                    f"Est. Gateway Fee:   {info['estimated_gateway_fee_egp']} EGP ({info['gateway_fee_type']})\n"
+                    f"Expected Profit:    {info['expected_profit_egp']} EGP {profit_ok}\n"
+                    f"Profit Margin:      {info['profit_margin_pct']}%\n"
+                    f"Min Profit Req.:    {info['min_profit_required_egp']} EGP"
+                )
+            except ValueError as exc:
+                self.client.send_message(chat_id, f"⚠️ {exc}")
+        elif cmd == "/hideproduct" and self._is_admin(uid):
+            if len(parts) == 1:
+                self._render_hide_products_list(chat_id, db, page=1)
+                return
+            elif len(parts) == 2:
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    self.client.send_message(chat_id, "Invalid product_id. Use an integer ID.")
+                    return
+                catalog = CatalogService(db, InsightXProvider(self.settings), self.settings)
+                try:
+                    product, changed = catalog.set_product_visibility(pid, visible=False, admin_telegram_id=uid)
+                    if not changed:
+                        self.client.send_message(chat_id, f"ℹ️ Product is already hidden.\n\nProduct: {product.name}\nID: {product.id}")
+                        return
+                    supplier_status = "Available" if product.availability else "Unavailable"
+                    self.client.send_message(
+                        chat_id,
+                        f"🙈 Product Hidden\n\n"
+                        f"{product.name}\n\n"
+                        f"Customers will no longer see this product in the store.\n\n"
+                        f"Supplier availability: {supplier_status}\n"
+                        f"Store visibility: Hidden"
+                    )
+                except ValueError as exc:
+                    self.client.send_message(chat_id, f"❌ {exc}")
+            else:
+                self.client.send_message(chat_id, "Usage: /hideproduct [product_id]\nExample: /hideproduct or /hideproduct 1")
+        elif cmd == "/showproduct" and self._is_admin(uid):
+            if len(parts) == 1:
+                self._render_show_products_list(chat_id, db, page=1)
+                return
+            elif len(parts) == 2:
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    self.client.send_message(chat_id, "Invalid product_id. Use an integer ID.")
+                    return
+                catalog = CatalogService(db, settings=self.settings)
+                try:
+                    product, changed = catalog.set_product_visibility(pid, visible=True, admin_telegram_id=uid)
+                    if not changed:
+                        self.client.send_message(chat_id, f"ℹ️ Product is already visible.\n\nProduct: {product.name}\nID: {product.id}")
+                        return
+                    supplier_status = "Available" if product.availability else "Unavailable"
+                    warning = ""
+                    if not product.availability:
+                        warning = "\n\n⚠️ However, the product is currently unavailable from the supplier, so customers will not be able to purchase it until supplier availability returns."
+                    self.client.send_message(
+                        chat_id,
+                        f"👁️ Product Visible\n\n"
+                        f"{product.name}\n\n"
+                        f"The product is now allowed to appear in the customer store.{warning}\n\n"
+                        f"Supplier availability: {supplier_status}\n"
+                        f"Store visibility: Visible"
+                    )
+                except ValueError as exc:
+                    self.client.send_message(chat_id, f"❌ {exc}")
+            else:
+                self.client.send_message(chat_id, "Usage: /showproduct [product_id]\nExample: /showproduct or /showproduct 1")
+        elif cmd in {"/changeprice", "/setprice"} and self._is_admin(uid):
+            if len(parts) == 1:
+                self._render_price_products_list(chat_id, db, page=1)
+                return
+            elif len(parts) == 2:
+                try:
+                    pid = int(parts[1])
+                except ValueError:
+                    self.client.send_message(chat_id, "Invalid product_id.")
+                    return
+                self._handle_admin_change_price_click(chat_id, db, pid, uid)
+            elif len(parts) == 3:
+                try:
+                    pid, price = int(parts[1]), Decimal(parts[2])
+                except (ValueError, TypeError):
+                    self.client.send_message(chat_id, "Invalid product_id or price. Use integers/decimals.")
+                    return
+                catalog = CatalogService(db, settings=self.settings)
+                try:
+                    product, bd = catalog.set_price_override(pid, price)
+                    self.client.send_message(
+                        chat_id,
+                        f"✅ Price override set\n\n"
+                        f"Product: {product.name}\n"
+                        f"Supplier Cost:      {product.supplier_cost} EGP\n"
+                        f"Suggested Price:    {product.suggested_price or 'N/A'} EGP\n"
+                        f"Manual Override:    {price} EGP\n"
+                        f"Final Price:        {price} EGP\n"
+                        f"Est. Gateway Fee:   {bd.payment_fee} EGP\n"
+                        f"Expected Profit:    {bd.actual_profit} EGP"
+                    )
+                except ValueError as exc:
+                    self.client.send_message(chat_id, f"⚠️ {exc}")
+            else:
+                self.client.send_message(chat_id, "Usage: /changeprice or /setprice <product_id> <price_egp>")
+        elif cmd in {"/reorderproducts", "/reorder"} and self._is_admin(uid):
+            self._render_admin_reorder_list(chat_id, db, page=1)
+            return
+        elif cmd in {"/sync", "/syncall"} and self._is_admin(uid):
+            catalog = CatalogService(db, InsightXProvider(self.settings), self.settings)
+            try:
+                result = catalog.sync()
+                fee_label = f"{result.gateway_fee_percent}% (estimated)"
+                text = (
+                    "🔄 Catalog Sync Complete\n\n"
+                    f"Products fetched: {result.fetched}\n"
+                    f"Products updated: {result.updated}\n"
+                    f"Saleable: {result.saleable}\n"
+                    f"Unavailable: {result.unavailable}\n\n"
+                    "Pricing:\n"
+                    f"Markup: {result.markup_value}%\n"
+                    f"Minimum Profit: {result.min_profit_egp} EGP\n"
+                    f"Gateway Fee: {fee_label}\n"
+                    f"Risk Reserve: {result.risk_reserve_egp} EGP\n\n"
+                    "Sync completed successfully."
+                )
+                self.client.send_message(chat_id, text)
+            except CatalogSyncLockedError:
+                self.client.send_message(
+                    chat_id,
+                    "⏳ Catalog sync is already running.\n\nPlease wait for it to finish."
+                )
+            except Exception as exc:
+                logger.warning("telegram_catalog_sync_failed: %s", exc)
+                self.client.send_message(
+                    chat_id,
+                    f"❌ Catalog Sync Failed\n\n"
+                    "The supplier catalog could not be refreshed.\n"
+                    "Existing catalog data was preserved.\n\n"
+                    f"Error: {exc}"
+                )
+        else:
+            self._show_store(chat_id, db)
+
+    def _handle_text(self, db, chat_id: int, user: dict, text: str) -> None:
+        uid = user["id"]
+
+        # --- 1. Active checkout session (wallet number entry) takes ABSOLUTE PRIORITY ---
+        session = db.scalar(
+            select(CheckoutSession)
+            .where(CheckoutSession.telegram_user_id == uid, CheckoutSession.state == "ACTIVE")
+            .order_by(CheckoutSession.created_at.desc())
+        )
+        if session and session.wallet_method:
+            # Clean up any lingering admin state immediately
+            self._admin_states.pop(uid, None)
+
+            clean_digits = "".join(ch for ch in text.strip() if ch.isdigit())
+            if len(clean_digits) != 11 or not clean_digits.startswith("01"):
+                self.client.send_message(
+                    chat_id,
+                    "⚠️ Invalid wallet number.\n\nPlease send your 11-digit Egyptian mobile wallet number (e.g. 01012345678):",
+                    keyboard([[('◀️ Cancel & Back to Store', 'store')]])
+                )
+                return
+            service = OrderService(db, self.settings)
+            try:
+                service.set_checkout_payment_details(session.id, session.wallet_method)
+                order = service.create_order_from_checkout(session.id, clean_digits)
+                order, payment, message = service.create_payment_request(
+                    order.id, clean_digits, Sha7nawyPaymentProvider(self.settings)
+                )
+            except (CheckoutError, ProviderError) as exc:
+                self.client.send_message(
+                    chat_id,
+                    f"⚠️ {exc}",
+                    keyboard([[('🛍️ Store Menu', 'store')]])
+                )
+                return
+            wallet_name = {
+                "vf_cash": "Vodafone Cash",
+                "or_cash": "Orange Cash",
+                "et_cash": "Etisalat Cash",
+            }.get(payment.wallet_method, payment.wallet_method)
+            self.client.send_message(
+                chat_id,
+                f"💳 Payment Request Created\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"Order ID:    {order.internal_order_id}\n"
+                f"Quantity:    {order.quantity}\n"
+                f"Unit price:  {order.customer_price} {order.currency}\n"
+                f"Total:       {payment.amount} {payment.currency}\n"
+                f"Wallet:      {wallet_name}\n"
+                f"Phone:       {clean_digits}\n"
+                f"Reference:   {payment.gateway_reference or 'N/A'}\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"{message}\n\n"
+                f"⚡ After you approve the wallet request on your phone, Subzone will verify the transaction and deliver your product immediately.",
+                keyboard([
+                    [('📦 View Order Status', f'order:{order.id}')],
+                    [('❌ Cancel Payment', f'cancel_pay:{order.id}')],
+                    [('🛍️ Store Menu', 'store')]
+                ])
+            )
+            return
+
+        # --- 2. Admin pending price change input (strict context & 5-min TTL) ---
+        if self._is_admin(uid) and uid in self._admin_states:
+            state = self._admin_states[uid]
+            # State expires after 5 minutes
+            if time.time() - state.get("created_at", 0) > 300:
+                self._admin_states.pop(uid, None)
+                self._show_store(chat_id, db)
+                return
+
+            if state.get("action") == "awaiting_price_input":
+                try:
+                    new_price = validate_admin_price_input(text)
+                except ValueError as exc:
+                    self.client.send_message(
+                        chat_id,
+                        f"⚠️ {exc}\n\nPlease send a valid price number (e.g. 800 or 799.50):",
+                        keyboard([[('❌ Cancel', 'admin:price_cancel')]])
+                    )
+                    return
+
+                state["action"] = "confirm_price_change"
+                state["new_price"] = new_price
+
+                confirm_text = (
+                    f"⚠️ Confirm Price Change\n\n"
+                    f"Product:\n"
+                    f"{state['product_name']}\n\n"
+                    f"Old price:\n"
+                    f"{state['current_price']} {state['currency']}\n\n"
+                    f"New price:\n"
+                    f"{new_price} {state['currency']}\n\n"
+                    f"Are you sure?"
+                )
+                self.client.send_message(
+                    chat_id,
+                    confirm_text,
+                    keyboard([
+                        [('✅ Confirm', f"admin:price_confirm:{state['product_id']}"), ('❌ Cancel', 'admin:price_cancel')]
+                    ])
+                )
+                return
+
+        # --- 3. Default fallback ---
+        self._show_store(chat_id, db)
+
+    def _handle_callback(self, callback: dict[str, Any]) -> None:
+        callback_id = callback.get("id")
+        data = str(callback.get("data") or "")
+        message = callback.get("message") or {}
+        chat_id = (message.get("chat") or {}).get("id")
+        user = callback.get("from") or {}
+        if callback_id:
+            try:
+                self.client.answer_callback_query(callback_id)
+            except TelegramApiError:
+                pass
+        if not chat_id or not user.get("id"):
+            return
+        db = self.db_factory()
+        should_close = (self.db_factory is SessionLocal)
+        try:
+            OrderService(db, self.settings).upsert_user(user["id"], user.get("username"), user.get("first_name"), user.get("last_name"), user.get("language_code"))
+            # Invalidate any lingering admin price state upon receiving any non-price callback
+            if not data.startswith("admin:price_") and not data.startswith("admin:change_price:"):
+                self._admin_states.pop(user["id"], None)
+            if data == "store":
+                self._show_store(chat_id, db, message.get("message_id"))
+            elif data.startswith("cat_refresh:"):
+                parts = data.split(":")
+                cat_id = int(parts[1])
+                page = int(parts[2]) if len(parts) > 2 else 1
+                self._show_category(chat_id, db, cat_id, message.get("message_id"), page=page, force_refresh=True)
+            elif data.startswith("cat_page:"):
+                parts = data.split(":")
+                cat_id = int(parts[1])
+                page = int(parts[2]) if len(parts) > 2 else 1
+                self._show_category(chat_id, db, cat_id, message.get("message_id"), page=page, force_refresh=False)
+            elif data.startswith("cat:"):
+                cat_id = int(data[4:])
+                self._show_category(chat_id, db, cat_id, message.get("message_id"), page=1, force_refresh=False)
+            elif data.startswith("prod_qty:"):
+                parts = data.split(":")
+                pid = int(parts[1])
+                qty = int(parts[2])
+                page = int(parts[3]) if len(parts) > 3 else 1
+                self._show_product(chat_id, db, pid, message.get("message_id"), quantity=qty, catalog_page=page)
+            elif data.startswith("prod:"):
+                parts = data.split(":")
+                pid = int(parts[1])
+                page = int(parts[2]) if len(parts) > 2 else 1
+                self._show_product(chat_id, db, pid, message.get("message_id"), catalog_page=page)
+            elif data.startswith("buy:"):
+                parts = data.split(":")
+                pid = int(parts[1])
+                qty = int(parts[2]) if len(parts) > 2 else 1
+                session = OrderService(db, self.settings).start_checkout(user["id"], pid, quantity=qty)
+                self._choose_wallet(chat_id, session.id, message.get("message_id"))
+            elif data.startswith("cancel_pay:"):
+                oid = int(data.split(":")[1])
+                self._show_cancel_payment_confirm(chat_id, db, user["id"], oid, message.get("message_id"))
+            elif data.startswith("cancel_pay_confirm:"):
+                oid = int(data.split(":")[1])
+                self._handle_cancel_payment_confirm(chat_id, db, user["id"], oid, message.get("message_id"))
+            elif data.startswith("wallet:"):
+                _, session_id, method = data.split(":", 2)
+                session = db.get(CheckoutSession, session_id)
+                if session is None or session.telegram_user_id != user["id"]:
+                    raise CheckoutError("Checkout session is no longer available")
+                session.wallet_method = method
+                db.commit()
+                self.client.send_message(chat_id, "📱 Send the 11-digit wallet number that should authorize this payment.\n\nYour number is used only to create this payment request.")
+            elif data == "orders":
+                self._show_orders(chat_id, db, user["id"], message.get("message_id"))
+            elif data.startswith("order:"):
+                self._show_order(chat_id, db, user["id"], int(data[6:]), message.get("message_id"))
+            elif data == "payments":
+                self._show_payments(chat_id, message.get("message_id"))
+            elif data == "offers":
+                self._show_offers(chat_id, message.get("message_id"))
+            elif data == "account":
+                self._show_account(chat_id, db, user, message.get("message_id"))
+            elif data == "support":
+                self._show_support(chat_id, message.get("message_id"))
+            elif data.startswith("admin:hide_page:") and self._is_admin(user["id"]):
+                page = int(data.split(":")[2])
+                self._render_hide_products_list(chat_id, db, page=page, message_id=message.get("message_id"))
+            elif data.startswith("admin:hide_product:") and self._is_admin(user["id"]):
+                pid = int(data.split(":")[2])
+                self._handle_admin_hide_product_click(chat_id, db, pid, user["id"], message.get("message_id"))
+            elif data.startswith("admin:show_page:") and self._is_admin(user["id"]):
+                page = int(data.split(":")[2])
+                self._render_show_products_list(chat_id, db, page=page, message_id=message.get("message_id"))
+            elif data.startswith("admin:show_product:") and self._is_admin(user["id"]):
+                pid = int(data.split(":")[2])
+                self._handle_admin_show_product_click(chat_id, db, pid, user["id"], message.get("message_id"))
+            elif data.startswith("admin:price_page:") and self._is_admin(user["id"]):
+                page = int(data.split(":")[2])
+                self._render_price_products_list(chat_id, db, page=page, message_id=message.get("message_id"))
+            elif data.startswith("admin:change_price:") and self._is_admin(user["id"]):
+                pid = int(data.split(":")[2])
+                self._handle_admin_change_price_click(chat_id, db, pid, user["id"], message.get("message_id"))
+            elif data.startswith("admin:price_confirm:") and self._is_admin(user["id"]):
+                pid = int(data.split(":")[2])
+                self._handle_admin_price_confirm_click(chat_id, db, pid, user["id"], message.get("message_id"))
+            elif data.startswith("admin:reorder:") and self._is_admin(user["id"]):
+                page = int(data.split(":")[2])
+                self._render_admin_reorder_list(chat_id, db, page=page, message_id=message.get("message_id"))
+            elif data.startswith("admin:reorder_sel:") and self._is_admin(user["id"]):
+                parts = data.split(":")
+                pid = int(parts[2])
+                page = int(parts[3]) if len(parts) > 3 else 1
+                self._render_admin_reorder_selected(chat_id, db, pid, page=page, message_id=message.get("message_id"))
+            elif data.startswith("admin:reorder_move:") and self._is_admin(user["id"]):
+                parts = data.split(":")
+                pid = int(parts[2])
+                direction = parts[3]
+                page = int(parts[4]) if len(parts) > 4 else 1
+                self._handle_admin_reorder_move_click(chat_id, db, pid, direction, page, user["id"], message.get("message_id"))
+            elif data.startswith("admin:reorder_pos:") and self._is_admin(user["id"]):
+                parts = data.split(":")
+                pid = int(parts[2])
+                pos = int(parts[3])
+                page = int(parts[4]) if len(parts) > 4 else 1
+                self._handle_admin_reorder_pos_click(chat_id, db, pid, pos, page, user["id"], message.get("message_id"))
+            elif data == "admin:price_cancel" and self._is_admin(user["id"]):
+                self._admin_states.pop(user["id"], None)
+                text = "❌ Price change cancelled.\n\nNo changes were made."
+                self._send_or_edit(chat_id, message.get("message_id"), text, keyboard([[('🔄 Back to Product Prices', 'admin:price_page:1'), ('◀️ Admin Menu', 'admin_pricing')]]))
+            elif data == "admin:visibility_cancel" and self._is_admin(user["id"]):
+                text = "❌ Selection cancelled."
+                self._send_or_edit(chat_id, message.get("message_id"), text, keyboard([[('◀️ Admin Menu', 'admin_pricing')]]))
+            elif data == "noop":
+                pass
+            elif data == "admin_pricing" and self._is_admin(user["id"]):
+                ps = PricingSettingsService(db)
+                info = ps.describe(self.settings)
+                source_label = "💾 DB" if info["source"] == "database" else "📦 .env defaults"
+                last_updated = info["last_updated_at"].strftime("%Y-%m-%d %H:%M UTC") if info["last_updated_at"] else "never"
+                markup_label = f"{info['markup_value']}% ({info['markup_type']})"
+                text = (
+                    f"📊 Global Pricing Settings [{source_label}]\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"Default Markup:        {markup_label}\n"
+                    f"Minimum Profit:        {info['min_profit_egp']} EGP\n"
+                    f"Est. Gateway Fee:      {info['estimated_gateway_fee_percent']}% (ESTIMATED)\n"
+                    f"Risk Reserve:          {info['risk_reserve_egp']} EGP\n"
+                    f"━━━━━━━━━━━━━━\n"
+                    f"Last updated: {last_updated}\n"
+                    f"Updated by: {info['last_updated_by']}\n\n"
+                    f"Commands:\n"
+                    f"/pricing | /changeprice\n"
+                    f"/reorderproducts\n"
+                    f"/hideproduct | /showproduct\n"
+                    f"/setmarkup <pct> | /setminprofit <egp>\n"
+                    f"/setgatewayfee <pct> | /setriskreserve <egp>\n"
+                    f"/sync"
+                )
+                buttons = [
+                    [('💰 Change Price', 'admin:price_page:1'), ('🔢 Reorder Products', 'admin:reorder:1')],
+                    [('🙈 Hide Product', 'admin:hide_page:1'), ('👁 Show Product', 'admin:show_page:1')],
+                    [('◀️ Back', 'account'), ('🛍️ Store', 'store')],
+                ]
+                self._send_or_edit(chat_id, message.get("message_id"), text, keyboard(buttons))
+        except Exception as exc:
+            logger.exception("telegram_callback_failed")
+            self.client.send_message(chat_id, f"⚠️ {exc if isinstance(exc, CheckoutError) else 'Please try again.'}")
+        finally:
+            if should_close:
+                db.close()
+
+    def _show_store(self, chat_id: int, db, message_id: int | None = None) -> None:
+        settings = self.settings
+        catalog = CatalogService(db, settings=settings)
+        categories = catalog.list_categories()
+
+        rows = []
+        if len(categories) == 1:
+            cat = categories[0]
+            products = catalog.list_products(cat.id)
+            rows.append([(f"🛍️ Browse All Products ({len(products)})", f"cat:{cat.id}")])
+        else:
+            for category in categories:
+                cat_prods = catalog.list_products(category.id)
+                rows.append([(f"📂 {category.name} ({len(cat_prods)})", f"cat:{category.id}")])
+
+        rows.append([('📦 My Orders', 'orders'), ('💳 Payment Methods', 'payments')])
+        rows.append([('🎁 Promotions', 'offers'), ('👤 My Account', 'account')])
+        rows.append([('📞 Support', 'support')])
+
+        text = (
+            "🛍️ SubZone Store\n\n"
+            "Premium digital subscriptions and services.\n\n"
+            "Choose what you need below:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _show_category(
+        self,
+        chat_id: int,
+        db,
+        category_id: int,
+        message_id: int | None = None,
+        page: int = 1,
+        force_refresh: bool = False,
+    ) -> None:
+        category = db.get(Category, category_id)
+        products = CatalogService(db, settings=self.settings).list_products(category_id)
+        cat_title = f"📂 {category.name}" if category else "🛍️ SubZone Catalog"
+
+        if not products:
+            text = f"{cat_title}\n\nNo products are currently available in this category."
+            rows = [
+                [('🔄 Refresh', f'cat_refresh:{category_id}:1')],
+                [('◀️ Main Menu', 'store')],
+            ]
+            self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+            return
+
+        total_products = len(products)
+        total_pages = max(1, math.ceil(total_products / CATALOG_PAGE_SIZE))
+        current_page = max(1, min(total_pages, int(page)))
+
+        # Calculate capacities for all products in category from ONE supplier snapshot
+        capacity_svc = SupplierCapacityService(db, self.settings)
+        snapshot = capacity_svc.get_capacity_snapshot(force_refresh=force_refresh)
+        capacities = capacity_svc.get_category_capacities(products)
+
+        logger.info(
+            "CATEGORY_RENDER",
+            extra={
+                "fields": {
+                    "category_name": category.name if category else "All",
+                    "product_count": total_products,
+                    "page": current_page,
+                    "total_pages": total_pages,
+                    "snapshot_obtained": snapshot is not None,
+                    "balance_usdt": str(snapshot.balance_usdt) if snapshot else "None",
+                    "supplier_product_count": len(snapshot.supplier_products) if snapshot else 0,
+                    "force_refresh": force_refresh,
+                }
+            },
+        )
+
+        start_idx = (current_page - 1) * CATALOG_PAGE_SIZE
+        end_idx = start_idx + CATALOG_PAGE_SIZE
+        page_products = products[start_idx:end_idx]
+
+        rows = []
+        for product in page_products:
+            price = resolve_final_price(product)
+            emoji_id = get_product_custom_emoji_id(product.name)
+            cap = capacities.get(product.id)
+            avail_qty = cap.available_quantity if cap else 0
+
+            if avail_qty > 0 and product.store_visible and product.is_active and product.availability:
+                button_text = f"🟢 {product.name} — {price} {product.currency}"
+            else:
+                button_text = f"❌ {product.name} — OUT OF STOCK"
+
+            logger.info(
+                "CATEGORY_PRODUCT_BUTTON",
+                extra={
+                    "fields": {
+                        "product_id": product.id,
+                        "name": product.name,
+                        "supplier_product_id": product.supplier_product_id,
+                        "cost_usdt": str(cap.supplier_cost_usdt) if cap else None,
+                        "stock": cap.supplier_stock if cap else None,
+                        "available_quantity": avail_qty,
+                        "button_text": button_text,
+                    }
+                },
+            )
+
+            rows.append([(button_text, f"prod:{product.id}:{current_page}", emoji_id)])
+
+        # Pagination & Refresh navigation rows
+        if total_pages > 1:
+            prev_btn = ('◀️', f'cat_page:{category_id}:{current_page - 1}') if current_page > 1 else (' ', 'noop')
+            page_btn = (f'{current_page} / {total_pages}', 'noop')
+            next_btn = ('▶️', f'cat_page:{category_id}:{current_page + 1}') if current_page < total_pages else (' ', 'noop')
+            rows.append([prev_btn, page_btn, next_btn])
+
+        rows.append([('🔄 Refresh', f'cat_refresh:{category_id}:{current_page}')])
+        rows.append([('◀️ Main Menu', 'store')])
+
+        header_text = (
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"{cat_title}\n\n"
+            "Choose a product to purchase:\n"
+            "━━━━━━━━━━━━━━━━━━━━"
+        )
+        self._send_or_edit(chat_id, message_id, header_text, keyboard(rows))
+
+    def _show_product(
+        self,
+        chat_id: int,
+        db,
+        product_id: int,
+        message_id: int | None = None,
+        quantity: int = 1,
+        catalog_page: int = 1,
+    ) -> None:
+        product = db.get(Product, product_id)
+        if product is None or not product.store_visible or not product.is_active:
+            raise CheckoutError("This product is currently unavailable")
+
+        capacity_svc = SupplierCapacityService(db, self.settings)
+        cap = capacity_svc.get_product_capacity(product)
+        avail_qty = cap.available_quantity
+        back_target = f"cat_page:{product.category_id}:{catalog_page}" if product.category_id else "store"
+
+        # If available_quantity == 0: show OUT OF STOCK / UNAVAILABLE card with NO checkout button
+        if avail_qty <= 0 or not cap.is_purchasable or not product.availability:
+            text = (
+                f"━━━━━━━━━━━━━━━━━━━━\n"
+                f"❌ Product Unavailable\n"
+                f"━━━━━━━━━━━━━━━━━━━━\n\n"
+                f"Product: {product.name}\n"
+                f"Status:  🔴 OUT OF STOCK\n\n"
+                f"This product is currently out of stock or unavailable for instant delivery.\n\n"
+                f"Possible reasons:\n"
+                f"• Supplier stock is empty\n"
+                f"• Current supplier wallet balance cannot cover this product\n\n"
+                f"Please check back shortly or explore other available products.\n"
+                f"━━━━━━━━━━━━━━━━━━━━"
+            )
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                text,
+                keyboard([
+                    [('◀️ Back to Catalog', back_target), ('🏠 Store Menu', 'store')]
+                ])
+            )
+            return
+
+        # Available product UI with live capacity bounding
+        max_qty = min(self.settings.max_product_quantity, avail_qty)
+        qty = max(1, min(max_qty, quantity))
+        final_price = resolve_final_price(product)
+        total_price = money(final_price * qty)
+        duration = f"\n⏱ Duration: {product.duration}" if product.duration else ""
+        delivery = f"\n⚡ Delivery: {product.delivery_type}" if product.delivery_type else "\n⚡ Delivery: Instant Digital Activation"
+        
+        text = (
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"✨ {product.name}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"💰 Unit price: {final_price} {product.currency}{duration}{delivery}\n"
+            f"🟢 Available:  {avail_qty} in stock\n\n"
+            f"🔢 Quantity:   {qty}\n"
+            f"💵 Total:      {total_price} {product.currency}\n\n"
+            f"📝 Description:\n{product.description or 'Official digital subscription with instant activation.'}\n"
+            f"━━━━━━━━━━━━━━━━━━━━"
+        )
+        prev_qty = max(1, qty - 1)
+        next_qty = min(max_qty, qty + 1)
+        qty_row = [
+            ('➖', f'prod_qty:{product.id}:{prev_qty}:{catalog_page}'),
+            (f'📦 {qty}', 'noop'),
+            ('➕', f'prod_qty:{product.id}:{next_qty}:{catalog_page}'),
+        ]
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                qty_row,
+                [(f'🛒 Continue to Checkout ({qty} × {final_price} = {total_price} {product.currency})', f'buy:{product.id}:{qty}')],
+                [('◀️ Back to Catalog', back_target), ('🏠 Store Menu', 'store')]
+            ])
+        )
+
+    def _choose_wallet(self, chat_id: int, session_id: str, message_id: int | None = None) -> None:
+        markup = keyboard([
+            [('🔴 Vodafone Cash', f'wallet:{session_id}:vf_cash')],
+            [('🟠 Orange Cash', f'wallet:{session_id}:or_cash')],
+            [('🟢 Etisalat Cash', f'wallet:{session_id}:et_cash')],
+            [('◀️ Cancel & Back to Store', 'store')]
+        ])
+        self._send_or_edit(chat_id, message_id, "💳 Choose your wallet payment provider:", markup)
+
+    def _show_orders(self, chat_id: int, db, telegram_user_id: int, message_id: int | None = None) -> None:
+        user = db.scalar(select(User).where(User.telegram_user_id == telegram_user_id))
+        orders = list(db.scalars(select(Order).where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(20))) if user else []
+        if not orders:
+            text = "📦 My Orders\n━━━━━━━━━━━━━━━━━━━━\nYou have no orders yet.\n\nBrowse the Store to place your first order!"
+            rows = [[('🛍️ Browse Store', 'store')]]
+        else:
+            text = "📦 My Orders\n━━━━━━━━━━━━━━━━━━━━\nChoose an order to view its status & activation codes:"
+            status_emojis = {
+                "FULFILLED": "✅",
+                "PAYMENT_CONFIRMED": "⏳",
+                "FULFILLMENT_PENDING": "⏳",
+                "FULFILLMENT_PROCESSING": "⏳",
+                "PENDING_PAYMENT": "💳",
+                "FAILED": "❌",
+                "CANCELLED": "🚫",
+            }
+            rows = [[(f"{status_emojis.get(order.status, '📦')} {order.internal_order_id} · {order.customer_amount} EGP", f"order:{order.id}")] for order in orders]
+            rows.append([('🛍️ Store Menu', 'store')])
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _show_order(self, chat_id: int, db, telegram_user_id: int, order_id: int, message_id: int | None = None) -> None:
+        order = db.scalar(select(Order).where(Order.id == order_id, Order.user.has(telegram_user_id=telegram_user_id)))
+        if order is None:
+            raise CheckoutError("Order not found")
+        product = db.get(Product, order.product_id)
+        payment_status = order.payment.status.title() if order.payment else "Not created"
+        text = (
+            f"📦 Order {order.internal_order_id}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Product:    {product.name if product else 'Digital product'}\n"
+            f"Quantity:   {order.quantity}\n"
+            f"Unit price: {order.customer_price} {order.currency}\n"
+            f"Total:      {order.customer_amount} {order.currency}\n"
+            f"Payment:    {payment_status}\n"
+            f"Status:     {order.status.replace('_', ' ').title()}\n"
+            f"Date:       {order.created_at:%Y-%m-%d %H:%M UTC}"
+        )
+        if order.status == "FULFILLED" and order.delivery_result:
+            codes: list[str] = order.delivery_result.get("codes") or []
+            if codes:
+                formatted = "\n".join(f"  🔑 {code}" for code in codes)
+                text += f"\n\n🎁 Your Activation Code(s):\n{formatted}\n\n⚠️ Keep these safe — they cannot be re-issued."
+            else:
+                text += "\n\n✅ Your product is ready. Contact support if you need help."
+        elif order.status == "FULFILLMENT_REVIEW":
+            text += "\n\n⏳ Your order is being reviewed by our team. We will notify you once ready."
+        elif order.status in {"FULFILLMENT_PENDING", "FULFILLMENT_PROCESSING"}:
+            text += "\n\n⏳ Your product is being prepared. Please wait a moment."
+
+        buttons = []
+        if order.status in {OrderStatus.PENDING_PAYMENT.value, OrderStatus.PAYMENT_CREATED.value, OrderStatus.PAYMENT_PENDING.value}:
+            buttons.append([('❌ Cancel Payment', f'cancel_pay:{order.id}')])
+        buttons.append([('📞 Order Support', 'support')])
+        buttons.append([('🛍️ Store', 'store'), ('📦 My Orders', 'orders')])
+        self._send_or_edit(chat_id, message_id, text, keyboard(buttons))
+
+    def _show_cancel_payment_confirm(self, chat_id: int, db, telegram_user_id: int, order_id: int, message_id: int | None = None) -> None:
+        order = db.scalar(select(Order).where(Order.id == order_id, Order.user.has(telegram_user_id=telegram_user_id)))
+        if order is None:
+            self._send_or_edit(chat_id, message_id, "⚠️ Order not found.", keyboard([[('🛍️ Store Menu', 'store')]]))
+            return
+        if order.status in {OrderStatus.PAYMENT_CONFIRMED.value, OrderStatus.FULFILLMENT_PENDING.value, OrderStatus.FULFILLMENT_PROCESSING.value, OrderStatus.FULFILLED.value}:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Payment Already Completed\n\nThis payment has already been confirmed and cannot be cancelled.",
+                keyboard([[('📦 View Order Status', f'order:{order.id}')], [('🛍️ Store Menu', 'store')]])
+            )
+            return
+        if order.status == OrderStatus.CANCELLED.value:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "ℹ️ Payment Already Cancelled\n\nThis payment request has already been cancelled.",
+                keyboard([[('🛍️ Back to Store', 'store')], [('📦 My Orders', 'orders')]])
+            )
+            return
+        if order.status not in {OrderStatus.PENDING_PAYMENT.value, OrderStatus.PAYMENT_CREATED.value, OrderStatus.PAYMENT_PENDING.value}:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                f"⚠️ This order cannot be cancelled in its current state ({order.status}).",
+                keyboard([[('📦 View Order Status', f'order:{order.id}')], [('🛍️ Store Menu', 'store')]])
+            )
+            return
+
+        text = (
+            f"⚠️ Cancel Payment?\n\n"
+            f"Order:\n"
+            f"{order.internal_order_id}\n\n"
+            f"Amount:\n"
+            f"{order.customer_amount} {order.currency}\n\n"
+            f"Are you sure you want to cancel this payment request?"
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                [('✅ Yes, Cancel Payment', f'cancel_pay_confirm:{order.id}'), ('↩️ Keep Payment', f'order:{order.id}')]
+            ])
+        )
+
+    def _handle_cancel_payment_confirm(self, chat_id: int, db, telegram_user_id: int, order_id: int, message_id: int | None = None) -> None:
+        service = OrderService(db, self.settings)
+        try:
+            order, msg = service.cancel_payment_request(order_id, telegram_user_id)
+        except ValueError as exc:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                f"⚠️ {exc}",
+                keyboard([[('📦 View Order Status', f'order:{order_id}')], [('🛍️ Store Menu', 'store')]])
+            )
+            return
+
+        text = (
+            f"❌ Payment Cancelled\n\n"
+            f"Order:\n"
+            f"{order.internal_order_id}\n\n"
+            f"The payment request has been cancelled.\n\n"
+            f"No payment will be processed by SubZone for this order."
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                [('🛍️ Back to Store', 'store'), ('📦 My Orders', 'orders')]
+            ])
+        )
+
+    def _show_payments(self, chat_id: int, message_id: int | None = None) -> None:
+        text = (
+            "💳 Payment Methods\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "SubZone supports automated wallet payments via:\n\n"
+            "• 🔴 Vodafone Cash\n"
+            "• 🟠 Orange Cash\n"
+            "• 🟢 Etisalat Cash\n\n"
+            "How to order:\n"
+            "1. Choose any product in the Store & tap 'Buy Now'.\n"
+            "2. Select your wallet network & enter your 11-digit mobile number.\n"
+            "3. Approve the payment request on your phone.\n"
+            "4. Your activation codes are delivered instantly in Telegram!"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard([[('🛍️ Browse Store', 'store'), ('📦 My Orders', 'orders')]]))
+
+    def _show_offers(self, chat_id: int, message_id: int | None = None) -> None:
+        text = (
+            "🎁 Special Offers & Promotions\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "✨ Best Deals available today in SubZone:\n\n"
+            "• Magic Pattern Starter 1 Year\n"
+            "• Warp Build & Mobbin Team 1 Year\n"
+            "• CapCut Pro & Gemini Pro\n\n"
+            "Browse our catalog for competitive pricing and instant delivery!"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard([[('🛍️ View Catalog', 'store'), ('🏠 Main Menu', 'store')]]))
+
+    def _show_account(self, chat_id: int, db, user: dict, message_id: int | None = None) -> None:
+        uid = user["id"]
+        account = db.scalar(select(User).where(User.telegram_user_id == uid))
+        name = (account.first_name if account else None) or user.get("first_name") or "Customer"
+        uname = f"@{user.get('username')}" if user.get("username") else "N/A"
+        is_admin_user = self._is_admin(uid)
+        role = "⭐ Administrator" if is_admin_user else "👤 Customer"
+
+        text = (
+            f"👤 My Account\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Name:        {name}\n"
+            f"Username:    {uname}\n"
+            f"Telegram ID: {uid}\n"
+            f"Role:        {role}\n"
+            f"━━━━━━━━━━━━━━━━━━━━"
+        )
+        buttons = [[('📦 My Orders', 'orders'), ('🛍️ Store', 'store')]]
+        if is_admin_user:
+            buttons.append([('📊 Pricing Settings', 'admin_pricing')])
+        buttons.append([('📞 Support', 'support')])
+        self._send_or_edit(chat_id, message_id, text, keyboard(buttons))
+
+    def _show_support(self, chat_id: int, message_id: int | None = None) -> None:
+        contact = f"@{self.settings.support_username.lstrip('@')}" if self.settings.support_username else "our support team"
+        text = (
+            f"📞 Customer Support\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Need help with your order or have a question?\n\n"
+            f"Direct Contact: {contact}\n\n"
+            f"💬 Please include your Order ID when inquiring about an existing order.\n"
+            f"Our team is available 24/7 to assist you."
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard([[('📦 My Orders', 'orders'), ('🛍️ Store', 'store')]]))
+
+    def _build_pagination_rows(
+        self,
+        page: int,
+        total_pages: int,
+        page_callback_prefix: str,
+        cancel_callback: str,
+        back_to_admin: bool = True,
+    ) -> list[list[Any]]:
+        rows: list[list[Any]] = []
+        if total_pages > 1:
+            prev_btn = ('◀️', f'{page_callback_prefix}:{page - 1}') if page > 1 else (' ', 'noop')
+            page_btn = (f'{page} / {total_pages}', 'noop')
+            next_btn = ('▶️', f'{page_callback_prefix}:{page + 1}') if page < total_pages else (' ', 'noop')
+            rows.append([prev_btn, page_btn, next_btn])
+
+        nav_row = [('❌ Cancel', cancel_callback)]
+        if back_to_admin:
+            nav_row.append(('◀️ Admin Menu', 'admin_pricing'))
+        rows.append(nav_row)
+        return rows
+
+    def _render_hide_products_list(self, chat_id: int, db, page: int = 1, message_id: int | None = None) -> None:
+        products = list(
+            db.scalars(
+                select(Product)
+                .where(Product.is_active.is_(True), Product.store_visible.is_(True))
+                .order_by(Product.name)
+            )
+        )
+        if not products:
+            text = (
+                "👁 No Visible Products\n\n"
+                "All products are currently hidden."
+            )
+            self._send_or_edit(chat_id, message_id, text, keyboard([[('◀️ Admin Menu', 'admin_pricing')]]))
+            return
+
+        total_items = len(products)
+        total_pages = max(1, math.ceil(total_items / ADMIN_PAGE_SIZE))
+        page = max(1, min(page, total_pages))
+
+        page_items = products[(page - 1) * ADMIN_PAGE_SIZE : page * ADMIN_PAGE_SIZE]
+        rows: list[list[Any]] = []
+        for prod in page_items:
+            price = resolve_final_price(prod)
+            emoji_id = get_product_custom_emoji_id(prod.name)
+            rows.append([(f"{prod.name} — {price} {prod.currency}", f"admin:hide_product:{prod.id}", emoji_id)])
+
+        rows.extend(self._build_pagination_rows(page, total_pages, "admin:hide_page", "admin:visibility_cancel"))
+        text = (
+            "👁 Visible Products\n\n"
+            "Choose a product to hide:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _handle_admin_hide_product_click(self, chat_id: int, db, product_id: int, admin_user_id: int, message_id: int | None = None) -> None:
+        product = db.get(Product, product_id)
+        if product is None:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product state has changed.\n\nPlease reopen the list and try again.",
+                keyboard([[('🔄 Back to Visible Products', 'admin:hide_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        if not product.store_visible:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                f"ℹ️ Product is already hidden.\n\n{product.name}\n\nCustomers will no longer see this product in the store.",
+                keyboard([[('🔄 Back to Visible Products', 'admin:hide_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        catalog = CatalogService(db, settings=self.settings)
+        product, changed = catalog.set_product_visibility(product_id, visible=False, admin_telegram_id=admin_user_id)
+        text = (
+            f"🙈 Product Hidden\n\n"
+            f"{product.name}\n\n"
+            f"Customers will no longer see this product in the store."
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                [('🔄 Back to Visible Products', 'admin:hide_page:1')],
+                [('◀️ Admin Menu', 'admin_pricing')]
+            ])
+        )
+
+    def _render_show_products_list(self, chat_id: int, db, page: int = 1, message_id: int | None = None) -> None:
+        products = list(
+            db.scalars(
+                select(Product)
+                .where(Product.is_active.is_(True), Product.store_visible.is_(False))
+                .order_by(Product.name)
+            )
+        )
+        if not products:
+            text = (
+                "🙈 No Hidden Products\n\n"
+                "All products are currently visible."
+            )
+            self._send_or_edit(chat_id, message_id, text, keyboard([[('◀️ Admin Menu', 'admin_pricing')]]))
+            return
+
+        total_items = len(products)
+        total_pages = max(1, math.ceil(total_items / ADMIN_PAGE_SIZE))
+        page = max(1, min(page, total_pages))
+
+        page_items = products[(page - 1) * ADMIN_PAGE_SIZE : page * ADMIN_PAGE_SIZE]
+        rows: list[list[Any]] = []
+        for prod in page_items:
+            price = resolve_final_price(prod)
+            emoji_id = get_product_custom_emoji_id(prod.name)
+            rows.append([(f"{prod.name} — {price} {prod.currency}", f"admin:show_product:{prod.id}", emoji_id)])
+
+        rows.extend(self._build_pagination_rows(page, total_pages, "admin:show_page", "admin:visibility_cancel"))
+        text = (
+            "🙈 Hidden Products\n\n"
+            "Choose a product to show:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _handle_admin_show_product_click(self, chat_id: int, db, product_id: int, admin_user_id: int, message_id: int | None = None) -> None:
+        product = db.get(Product, product_id)
+        if product is None:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product state has changed.\n\nPlease reopen the list and try again.",
+                keyboard([[('🔄 Back to Hidden Products', 'admin:show_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        if product.store_visible:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                f"ℹ️ Product is already visible.\n\n{product.name}\n\nThe product is now allowed to appear in the customer store.",
+                keyboard([[('🔄 Back to Hidden Products', 'admin:show_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        catalog = CatalogService(db, settings=self.settings)
+        product, changed = catalog.set_product_visibility(product_id, visible=True, admin_telegram_id=admin_user_id)
+        warning = ""
+        if not product.availability:
+            warning = "\n\n⚠️ Note: Product is currently unavailable from the supplier, so customers will not be able to purchase it until supplier availability returns."
+
+        text = (
+            f"👁 Product Visible\n\n"
+            f"{product.name}\n\n"
+            f"The product is now allowed to appear in the customer store.{warning}"
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                [('🔄 Back to Hidden Products', 'admin:show_page:1')],
+                [('◀️ Admin Menu', 'admin_pricing')]
+            ])
+        )
+
+    def _render_price_products_list(self, chat_id: int, db, page: int = 1, message_id: int | None = None) -> None:
+        products = list(
+            db.scalars(
+                select(Product)
+                .where(Product.is_active.is_(True))
+                .order_by(Product.name)
+            )
+        )
+        if not products:
+            text = (
+                "📦 No Products\n\n"
+                "There are currently no products to manage."
+            )
+            self._send_or_edit(chat_id, message_id, text, keyboard([[('◀️ Admin Menu', 'admin_pricing')]]))
+            return
+
+        total_items = len(products)
+        total_pages = max(1, math.ceil(total_items / ADMIN_PAGE_SIZE))
+        page = max(1, min(page, total_pages))
+
+        page_items = products[(page - 1) * ADMIN_PAGE_SIZE : page * ADMIN_PAGE_SIZE]
+        rows: list[list[Any]] = []
+        for prod in page_items:
+            price = resolve_final_price(prod)
+            emoji_id = get_product_custom_emoji_id(prod.name)
+            rows.append([(f"{prod.name} — {price} {prod.currency}", f"admin:change_price:{prod.id}", emoji_id)])
+
+        rows.extend(self._build_pagination_rows(page, total_pages, "admin:price_page", "admin:price_cancel"))
+        text = (
+            "💰 Product Prices\n\n"
+            "Choose a product:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _handle_admin_change_price_click(self, chat_id: int, db, product_id: int, admin_user_id: int, message_id: int | None = None) -> None:
+        product = db.get(Product, product_id)
+        if product is None:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product state has changed.\n\nPlease reopen the list and try again.",
+                keyboard([[('🔄 Back to Product Prices', 'admin:price_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        current_price = resolve_final_price(product)
+        self._admin_states[admin_user_id] = {
+            "action": "awaiting_price_input",
+            "product_id": product.id,
+            "product_name": product.name,
+            "current_price": current_price,
+            "currency": product.currency,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "created_at": time.time(),
+        }
+
+        text = (
+            f"💰 Change Price\n\n"
+            f"{product.name}\n\n"
+            f"Current price:\n"
+            f"{current_price} {product.currency}\n\n"
+            f"Send the new price:"
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([[('❌ Cancel', 'admin:price_cancel')]])
+        )
+
+    def _handle_admin_price_confirm_click(self, chat_id: int, db, product_id: int, admin_user_id: int, message_id: int | None = None) -> None:
+        state = self._admin_states.get(admin_user_id)
+        if not state or state.get("action") != "confirm_price_change" or state.get("product_id") != product_id:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ No active pending price change session found.\n\nPlease select a product and try again.",
+                keyboard([[('🔄 Back to Product Prices', 'admin:price_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        new_price = state["new_price"]
+        old_price = state["current_price"]
+        currency = state["currency"]
+
+        product = db.get(Product, product_id)
+        if product is None:
+            self._admin_states.pop(admin_user_id, None)
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product state has changed.\n\nPlease reopen the list and try again.",
+                keyboard([[('🔄 Back to Product Prices', 'admin:price_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        catalog = CatalogService(db, settings=self.settings)
+        try:
+            product, bd = catalog.set_price_override(product_id, new_price)
+        except ValueError as exc:
+            self._admin_states.pop(admin_user_id, None)
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                f"⚠️ Cannot set price: {exc}",
+                keyboard([[('🔄 Back to Product Prices', 'admin:price_page:1'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        self._admin_states.pop(admin_user_id, None)
+        text = (
+            f"✅ Price Updated\n\n"
+            f"{product.name}\n\n"
+            f"{old_price} {currency} → {new_price} {currency}"
+        )
+        self._send_or_edit(
+            chat_id,
+            message_id,
+            text,
+            keyboard([
+                [('🔄 Back to Product Prices', 'admin:price_page:1')],
+                [('◀️ Admin Menu', 'admin_pricing')]
+            ])
+        )
+
+    def _render_admin_reorder_list(self, chat_id: int, db, page: int = 1, message_id: int | None = None) -> None:
+        catalog = CatalogService(db, settings=self.settings)
+        products = catalog.list_reorderable_products()
+        if not products:
+            text = "🔢 Product Display Order\n\nNo visible products found."
+            self._send_or_edit(chat_id, message_id, text, keyboard([[('◀️ Admin Menu', 'admin_pricing')]]))
+            return
+
+        total_items = len(products)
+        total_pages = max(1, math.ceil(total_items / ADMIN_PAGE_SIZE))
+        page = max(1, min(page, total_pages))
+
+        start_idx = (page - 1) * ADMIN_PAGE_SIZE
+        page_items = products[start_idx : start_idx + ADMIN_PAGE_SIZE]
+
+        rows: list[list[Any]] = []
+        for idx, prod in enumerate(page_items, start=start_idx + 1):
+            emoji_id = get_product_custom_emoji_id(prod.name)
+            rows.append([(f"{idx}. {prod.name}", f"admin:reorder_sel:{prod.id}:{page}", emoji_id)])
+
+        rows.extend(self._build_pagination_rows(page, total_pages, "admin:reorder", "admin:visibility_cancel"))
+        text = (
+            "🔢 Product Display Order\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "Select a product to change its position:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _render_admin_reorder_selected(
+        self, chat_id: int, db, product_id: int, page: int = 1, message_id: int | None = None
+    ) -> None:
+        target = db.get(Product, product_id)
+        if target is None or not target.store_visible or not target.is_active:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product state has changed.\n\nPlease reopen the list and try again.",
+                keyboard([[('🔄 Back to Products', f'admin:reorder:{page}'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        catalog = CatalogService(db, settings=self.settings)
+        products = catalog.list_reorderable_products()
+        total_items = len(products)
+
+        current_pos = None
+        for idx, p in enumerate(products, start=1):
+            if p.id == target.id:
+                current_pos = idx
+                break
+
+        if current_pos is None:
+            self._send_or_edit(
+                chat_id,
+                message_id,
+                "⚠️ Product is not in the visible products list.",
+                keyboard([[('🔄 Back to Products', f'admin:reorder:{page}'), ('◀️ Admin Menu', 'admin_pricing')]])
+            )
+            return
+
+        rows: list[list[Any]] = []
+        # Quick Move Up / Down
+        move_row = []
+        if current_pos > 1:
+            move_row.append(('⬆️ Move Up', f'admin:reorder_move:{target.id}:up:{page}'))
+        if current_pos < total_items:
+            move_row.append(('⬇️ Move Down', f'admin:reorder_move:{target.id}:down:{page}'))
+        if move_row:
+            rows.append(move_row)
+
+        # Position quick-jump buttons (in rows of 5)
+        pos_row: list[tuple[str, str]] = []
+        for pos in range(1, total_items + 1):
+            if pos == current_pos:
+                pos_row.append((f"[{pos}]", "noop"))
+            else:
+                pos_row.append((f"Pos {pos}", f"admin:reorder_pos:{target.id}:{pos}:{page}"))
+            if len(pos_row) == 5:
+                rows.append(pos_row)
+                pos_row = []
+        if pos_row:
+            rows.append(pos_row)
+
+        rows.append([('◀️ Back to List', f'admin:reorder:{page}'), ('◀️ Admin Menu', 'admin_pricing')])
+
+        text = (
+            f"🔢 Reorder Product\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"Product:  {target.name}\n"
+            f"Position: {current_pos} of {total_items}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"Choose a quick action or select target position:"
+        )
+        self._send_or_edit(chat_id, message_id, text, keyboard(rows))
+
+    def _handle_admin_reorder_move_click(
+        self, chat_id: int, db, product_id: int, direction: str, page: int, admin_user_id: int, message_id: int | None = None
+    ) -> None:
+        catalog = CatalogService(db, settings=self.settings)
+        products = catalog.list_reorderable_products()
+        current_pos = None
+        for idx, p in enumerate(products, start=1):
+            if p.id == product_id:
+                current_pos = idx
+                break
+
+        if current_pos is None:
+            self._render_admin_reorder_list(chat_id, db, page=page, message_id=message_id)
+            return
+
+        new_pos = current_pos - 1 if direction == "up" else current_pos + 1
+        if 1 <= new_pos <= len(products):
+            catalog.reorder_product(product_id, new_pos, admin_telegram_id=admin_user_id)
+
+        self._render_admin_reorder_selected(chat_id, db, product_id, page=page, message_id=message_id)
+
+    def _handle_admin_reorder_pos_click(
+        self, chat_id: int, db, product_id: int, new_position: int, page: int, admin_user_id: int, message_id: int | None = None
+    ) -> None:
+        catalog = CatalogService(db, settings=self.settings)
+        try:
+            catalog.reorder_product(product_id, new_position, admin_telegram_id=admin_user_id)
+        except ValueError as exc:
+            logger.warning("reorder_failed: %s", exc)
+
+        self._render_admin_reorder_selected(chat_id, db, product_id, page=page, message_id=message_id)
+
+    def _send_or_edit(self, chat_id: int, message_id: int | None, text: str, markup: dict) -> None:
+        if message_id:
+            try:
+                self.client.edit_message_text(chat_id, message_id, text, markup)
+                return
+            except TelegramApiError:
+                pass
+        self.client.send_message(chat_id, text, markup)
+
+
+class TelegramPollingWorker:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.client = TelegramClient(settings)
+        self.bot = TelegramBot(settings, self.client)
+        self._stop = asyncio.Event()
+
+    async def run(self) -> None:
+        offset: int | None = None
+        while not self._stop.is_set():
+            try:
+                updates = await asyncio.to_thread(self.client.get_updates, offset)
+                for update in updates:
+                    offset = int(update["update_id"]) + 1
+                    await asyncio.to_thread(self.bot.handle_update, update)
+            except TelegramApiError:
+                logger.exception("telegram_polling_failed")
+                await asyncio.sleep(5)
+            except asyncio.CancelledError:
+                raise
+
+    async def stop(self) -> None:
+        self._stop.set()

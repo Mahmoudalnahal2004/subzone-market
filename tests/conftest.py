@@ -1,0 +1,110 @@
+from __future__ import annotations
+
+from decimal import Decimal
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.config import Settings
+from app.db import Base
+
+
+@pytest.fixture()
+def db():
+    engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine, expire_on_commit=False)
+    session = Session()
+    try:
+        yield session
+    finally:
+        session.close()
+        Base.metadata.drop_all(engine)
+
+
+@pytest.fixture(autouse=True)
+def auto_reset_capacity_cache():
+    from app.services.capacity import SupplierCapacityService
+    SupplierCapacityService.reset_cache()
+    yield
+    SupplierCapacityService.reset_cache()
+
+
+@pytest.fixture()
+def settings() -> Settings:
+    return Settings(
+        app_env="test",
+        database_url="sqlite://",
+        insightx_api_key="",
+        payment_gateway_base_url="",
+        payment_gateway_public_key="",
+        payment_gateway_secret_key="",
+        default_currency="EGP",
+        default_markup_type="fixed",
+        default_markup_value=Decimal("10"),
+        payment_gateway_fee_percent=3.0,
+        default_payment_fee_percent=3.0,
+        gateway_fee_fail_closed=False,
+        gateway_minimum_price_egp=5.0,
+        payment_gateway_webhook_verify_status=True,
+        min_profit=Decimal("0"),
+    )
+
+
+class MockTelegramClient:
+    def __init__(self) -> None:
+        self.sent_messages: list[dict] = []
+        self.edited_messages: list[dict] = []
+        self.answered_callbacks: list[dict] = []
+
+    def send_message(self, telegram_user_id: int, text: str, reply_markup: dict | None = None) -> dict:
+        msg = {
+            "message_id": len(self.sent_messages) + 1,
+            "chat_id": telegram_user_id,
+            "text": text,
+            "reply_markup": reply_markup,
+        }
+        self.sent_messages.append(msg)
+        return msg
+
+    def edit_message_text(self, chat_id: int, message_id: int, text: str, reply_markup: dict | None = None) -> dict:
+        msg = {
+            "message_id": message_id,
+            "chat_id": chat_id,
+            "text": text,
+            "reply_markup": reply_markup,
+        }
+        self.edited_messages.append(msg)
+        return msg
+
+    def answer_callback_query(self, callback_query_id: str, text: str | None = None) -> dict:
+        ans = {"callback_query_id": callback_query_id, "text": text}
+        self.answered_callbacks.append(ans)
+        return ans
+
+
+@pytest.fixture
+def admin_bot_setup(db):
+    from app.telegram import TelegramBot
+
+    test_settings = Settings(
+        app_env="test",
+        database_url="sqlite://",
+        insightx_api_key="",
+        payment_gateway_base_url="",
+        payment_gateway_public_key="",
+        payment_gateway_secret_key="",
+        telegram_bot_token="test:token",
+        admin_telegram_ids=[1001, 1002],
+        markup_percent="20.0",
+        min_profit_egp="50.0",
+        gateway_fee_percent="2.0",
+        gateway_minimum_price_egp="10.0",
+        risk_reserve_egp="5.0",
+    )
+    client = MockTelegramClient()
+    bot = TelegramBot(test_settings, client, db_factory=lambda: db)
+    return test_settings, client, bot, db
+

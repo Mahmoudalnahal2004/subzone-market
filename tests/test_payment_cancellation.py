@@ -1,0 +1,259 @@
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+import pytest
+from sqlalchemy import select
+
+from app.models import Category, CheckoutSession, Order, Payment, Product
+from app.providers.base import PaymentCreateResult, PaymentStatusResult
+from app.services.orders import CheckoutError, OrderService
+from app.services.payments import PaymentService
+from app.state_machine import OrderStatus
+
+
+def _create_order_for_test(db, user_id=3001, status=OrderStatus.PENDING_PAYMENT.value, quantity=3):
+    cat = Category(slug="canc-cat", name="Cancel Category", is_active=True)
+    db.add(cat)
+    db.flush()
+    prod = Product(
+        supplier_product_id="SUP-CANC-1",
+        name="Gemini Pro 18 Months",
+        category_id=cat.id,
+        supplier_cost=Decimal("100.00"),
+        customer_price=Decimal("200.00"),
+        suggested_price=Decimal("200.00"),
+        currency="EGP",
+        availability=True,
+        store_visible=True,
+        is_active=True,
+    )
+    db.add(prod)
+    db.flush()
+
+    service = OrderService(db, None)
+    user = service.upsert_user(user_id, "testuser", "Test", "User", "en")
+    
+    session = CheckoutSession(
+        id=f"sess_{user_id}",
+        telegram_user_id=user_id,
+        product_id=prod.id,
+        quantity=quantity,
+        state="ACTIVE",
+        wallet_method="vf_cash",
+        expires_at=datetime.now(UTC) + timedelta(minutes=20),
+    )
+    db.add(session)
+    db.flush()
+
+    order = Order(
+        internal_order_id=f"SUBZ-TEST-{user_id}",
+        user_id=user.id,
+        product_id=prod.id,
+        checkout_session_id=session.id,
+        quantity=quantity,
+        status=status,
+        customer_price=Decimal("200.00"),
+        customer_amount=Decimal("600.00"),
+        supplier_cost=Decimal("300.00"),
+        payment_fee=Decimal("12.00"),
+        risk_reserve=Decimal("15.00"),
+        gross_profit=Decimal("300.00"),
+        net_profit=Decimal("273.00"),
+        currency="EGP",
+    )
+    db.add(order)
+    db.flush()
+
+    payment = Payment(
+        order_id=order.id,
+        idempotency_key=order.internal_order_id,
+        gateway_transaction_id=f"GTX_{user_id}",
+        gateway_reference=f"REF_{user_id}",
+        amount=Decimal("600.00"),
+        currency="EGP",
+        wallet_method="vf_cash",
+        wallet_number_last4="9281",
+        status="CANCELLED" if status == OrderStatus.CANCELLED.value else ("COMPLETED" if status == OrderStatus.PAYMENT_CONFIRMED.value else "PENDING"),
+    )
+    db.add(payment)
+    db.commit()
+    return order, session, payment
+
+
+def test_payment_cancellation_interactive_flow(admin_bot_setup):
+    """Test full cancellation confirmation and execution flow."""
+    settings, client, bot, db = admin_bot_setup
+    order, session, payment = _create_order_for_test(db, user_id=3001, status=OrderStatus.PAYMENT_PENDING.value)
+
+    # Step 1: User clicks [ ❌ Cancel Payment ] on order screen
+    bot.handle_update({
+        "update_id": 1,
+        "callback_query": {
+            "id": "cb_cancel_tap",
+            "from": {"id": 3001},
+            "message": {"message_id": 50, "chat": {"id": 3001}},
+            "data": f"cancel_pay:{order.id}",
+        },
+    })
+    msg = client.edited_messages[-1]
+    assert "⚠️ Cancel Payment?" in msg["text"]
+    assert order.internal_order_id in msg["text"]
+    assert "600.00 EGP" in msg["text"]
+    assert "Are you sure you want to cancel this payment request?" in msg["text"]
+
+    # Verify order is NOT cancelled yet (confirmation required!)
+    db.refresh(order)
+    assert order.status == OrderStatus.PAYMENT_PENDING.value
+
+    # Step 2: User confirms cancellation [ ✅ Yes, Cancel Payment ]
+    bot.handle_update({
+        "update_id": 2,
+        "callback_query": {
+            "id": "cb_cancel_confirm",
+            "from": {"id": 3001},
+            "message": {"message_id": 50, "chat": {"id": 3001}},
+            "data": f"cancel_pay_confirm:{order.id}",
+        },
+    })
+    msg = client.edited_messages[-1]
+    assert "❌ Payment Cancelled" in msg["text"]
+    assert "No payment will be processed by SubZone for this order." in msg["text"]
+
+    # Verify DB mutations:
+    db.refresh(order)
+    db.refresh(payment)
+    db.refresh(session)
+    assert order.status == OrderStatus.CANCELLED.value
+    assert payment.status == "CANCELLED"
+    assert session.state == "CANCELLED"
+
+
+def test_paid_payment_cannot_be_cancelled(admin_bot_setup):
+    """Race condition: If payment becomes PAID/CONFIRMED, cancellation must be safely rejected."""
+    settings, client, bot, db = admin_bot_setup
+    order, session, payment = _create_order_for_test(db, user_id=3002, status=OrderStatus.PAYMENT_CONFIRMED.value)
+
+    bot.handle_update({
+        "update_id": 10,
+        "callback_query": {
+            "id": "cb_cancel_paid",
+            "from": {"id": 3002},
+            "message": {"message_id": 60, "chat": {"id": 3002}},
+            "data": f"cancel_pay:{order.id}",
+        },
+    })
+    msg = client.edited_messages[-1]
+    assert "⚠️ Payment Already Completed" in msg["text"]
+
+    # Try direct forged confirmation callback
+    bot.handle_update({
+        "update_id": 11,
+        "callback_query": {
+            "id": "cb_cancel_paid_confirm",
+            "from": {"id": 3002},
+            "message": {"message_id": 60, "chat": {"id": 3002}},
+            "data": f"cancel_pay_confirm:{order.id}",
+        },
+    })
+    msg = client.edited_messages[-1]
+    assert "Payment has already been confirmed and cannot be cancelled" in msg["text"]
+
+    # DB state must remain PAYMENT_CONFIRMED
+    db.refresh(order)
+    assert order.status == OrderStatus.PAYMENT_CONFIRMED.value
+
+
+def test_late_webhook_ignored_for_cancelled_order(admin_bot_setup):
+    """A late Sha7nawy completed webhook for a CANCELLED order must be safely ignored and never fulfill."""
+    settings, client, bot, db = admin_bot_setup
+    order, session, payment = _create_order_for_test(db, user_id=3003, status=OrderStatus.CANCELLED.value)
+
+    from unittest.mock import MagicMock
+    from app.models import PaymentEvent, PaymentTransaction
+    from app.services.notifications import NotificationService
+    from app.services.fulfillment import FulfillmentService
+
+    mock_provider = MagicMock()
+    mock_supplier = MagicMock()
+    mock_telegram_sender = MagicMock()
+    
+    notifications = NotificationService(db, mock_telegram_sender)
+    fulfillment = FulfillmentService(db, mock_supplier, settings, notifications)
+    fulfillment.fulfill_order = MagicMock(wraps=fulfillment.fulfill_order)
+
+    ps = PaymentService(db, mock_provider, settings, fulfillment=fulfillment, notifications=notifications)
+    webhook_payload = {
+        "event": "transaction.updated",
+        "transaction": {
+            "id": payment.gateway_transaction_id,
+            "reference": payment.gateway_reference,
+            "status": "completed",
+            "amount": 600.0,
+            "currency": "EGP",
+            "method": "vf_cash",
+            "phone": "01003019281",
+        }
+    }
+    result = ps.process_webhook(webhook_payload, b"{}")
+
+    # 1. Accepted with clean response
+    assert result["ok"] is True
+    assert result["ignored"] is True
+    assert result["reason"] == "order_cancelled"
+
+    # 2. PaymentEvent created with status IGNORED_ORDER_CANCELLED
+    event = db.scalar(select(PaymentEvent).where(PaymentEvent.gateway_transaction_id == payment.gateway_transaction_id))
+    assert event is not None
+    assert event.status == "IGNORED_ORDER_CANCELLED"
+
+    # 3. Order remains CANCELLED
+    db.refresh(order)
+    assert order.status == OrderStatus.CANCELLED.value
+
+    # 4. Payment remains CANCELLED
+    db.refresh(payment)
+    assert payment.status == "CANCELLED"
+
+    # 5. Zero PaymentTransaction records
+    tx_count = db.scalar(select(PaymentTransaction).where(PaymentTransaction.order_id == order.id))
+    assert tx_count is None
+
+    # 6. FulfillmentService.fulfill_order NOT called
+    fulfillment.fulfill_order.assert_not_called()
+
+    # 7. No delivery result or activation codes
+    assert order.delivery_result is None
+
+    # 8. No customer fulfillment notification sent
+    mock_telegram_sender.send_message.assert_not_called()
+
+    # 9. No supplier (InsightX) API call made
+    mock_supplier.create_order_typed.assert_not_called()
+
+    # 10. Duplicate delivery idempotency
+    dup_res = ps.process_webhook(webhook_payload, b"{}")
+    assert dup_res["ok"] is True
+    assert dup_res["duplicate"] is True
+
+
+def test_new_order_starts_cleanly_after_cancellation(admin_bot_setup):
+    """After cancelling an order, starting a new purchase starts cleanly at quantity 1."""
+    settings, client, bot, db = admin_bot_setup
+    order, session, payment = _create_order_for_test(db, user_id=3004, status=OrderStatus.PENDING_PAYMENT.value)
+
+    # Cancel the order
+    service = OrderService(db, settings)
+    service.cancel_payment_request(order.id, 3004)
+
+    # User opens product again
+    bot.handle_update({
+        "update_id": 20,
+        "callback_query": {
+            "id": "cb_new_prod",
+            "from": {"id": 3004},
+            "message": {"message_id": 70, "chat": {"id": 3004}},
+            "data": f"prod:{order.product_id}",
+        },
+    })
+    msg = client.edited_messages[-1]
+    assert "Quantity:   1" in msg["text"]
+    assert "Total:      200.00 EGP" in msg["text"]
